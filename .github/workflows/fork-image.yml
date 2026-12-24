@@ -20,6 +20,10 @@ jobs:
   check:
     if: github.repository_owner != 'outline'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ["tsc --incremental false", "lint --quiet", "test:app", "test:shared"]
     env:
       NODE_ENV: test
       NODE_OPTIONS: --max-old-space-size=8192
@@ -32,10 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/install
-      - run: yarn tsc --incremental false
-      - run: yarn lint --quiet
-      - run: yarn test:app
-      - run: yarn test:shared
+      - run: yarn ${{ matrix.task }}
 
   image:
     if: github.repository_owner != 'outline'
