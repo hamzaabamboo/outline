@@ -46,6 +46,8 @@ jobs:
       packages: write
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      candidate: ${{ steps.meta.outputs.candidate }}
+      previous: ${{ steps.meta.outputs.previous }}
     steps:
       - uses: actions/checkout@v5
 
@@ -72,17 +74,29 @@ jobs:
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             -t "${{ steps.meta.outputs.image }}" .
 
-      - name: Test deploy and rollback from the deployed version
-        run: scripts/fork-deploy.test.sh "outlinewiki/outline:${{ steps.meta.outputs.previous }}" "${{ steps.meta.outputs.image }}"
-
       - name: Push candidate
         run: |
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker tag "${{ steps.meta.outputs.image }}" "${{ steps.meta.outputs.candidate }}"
           docker push "${{ steps.meta.outputs.candidate }}"
 
+  deploy-test:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [rollback, upgrade]
+    steps:
+      - uses: actions/checkout@v5
+      - run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - run: scripts/fork-deploy.test.sh ${{ matrix.scenario }} "outlinewiki/outline:${{ needs.image.outputs.previous }}" "${{ needs.image.outputs.candidate }}"
+
   publish:
-    needs: [check, image]
+    needs: [check, image, deploy-test]
     runs-on: ubuntu-latest
     permissions:
       packages: write

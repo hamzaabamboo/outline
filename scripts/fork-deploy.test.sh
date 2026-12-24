@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-image_old=${1:?usage: fork-deploy.test.sh OLD_IMAGE NEW_IMAGE}
-image_new=${2:?usage: fork-deploy.test.sh OLD_IMAGE NEW_IMAGE}
+usage="usage: fork-deploy.test.sh rollback|upgrade OLD_IMAGE NEW_IMAGE"
+scenario=${1:?$usage}
+image_old=${2:?$usage}
+image_new=${3:?$usage}
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "$HOME/outline-deploy-test.XXXXXX")
 
@@ -25,7 +27,7 @@ expect() {
   else
     echo "not ok: $1 (expected $3, got $2)"
     docker compose --project-directory "$OUTLINE_DIR" logs --tail 60
-    tail -n 60 "$OUTLINE_BACKUP_DIR"/deploy-*.log
+    tail -n 60 "$OUTLINE_BACKUP_DIR"/deploy-*.log || true
     exit 1
   fi
 }
@@ -35,7 +37,7 @@ query() {
 }
 
 healthy() {
-  curl -fsS -m 5 http://127.0.0.1:3015/_health || true
+  curl -fs -m 5 http://127.0.0.1:3015/_health || true
 }
 
 version() {
@@ -48,7 +50,8 @@ databases() {
 
 docker network create internal-services
 docker run -d --name redis --network internal-services redis:8
-docker run -d --name postgres -p 5432:5432 -e POSTGRES_USER=user -e POSTGRES_PASSWORD=pass -e POSTGRES_DB=outline postgres:14
+docker run -d --name postgres -p 5432:5432 -e POSTGRES_USER=user -e POSTGRES_PASSWORD=pass -e POSTGRES_DB=outline postgres:14 \
+  -c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
 timeout 60 bash -c 'until docker exec postgres pg_isready -h 127.0.0.1 -U user -d outline; do sleep 1; done'
 
 cat >"$OUTLINE_DIR/docker-compose.yml" <<'YAML'
@@ -83,31 +86,38 @@ ENV
 
 echo "OUTLINE_IMAGE=$image_old" >"$OUTLINE_DIR/.env"
 docker compose --project-directory "$OUTLINE_DIR" up -d
-timeout 240 bash -c 'until curl -fsS http://127.0.0.1:3015/_health; do sleep 2; done'
+timeout 90 bash -c 'until curl -fs http://127.0.0.1:3015/_health; do sleep 2; done' || true
+expect "deployed version starts" "$(healthy)" OK
 query outline "insert into teams (id, name, \"createdAt\", \"updatedAt\") values (gen_random_uuid(), 'Deploy test', now(), now())"
 version_old=$(version)
 migrations_old=$(query outline 'select count(*) from "SequelizeMeta"')
 
-docker build -q -t outline-broken:test - <<DOCKERFILE
+test_rollback() {
+  docker build -q -t outline-broken:test - <<DOCKERFILE
 FROM $image_new
 CMD ["sh", "-c", "node_modules/.bin/sequelize db:migrate --env=production-ssl-disabled; exit 1"]
 DOCKERFILE
-status=0
-bash -s -- outline-broken:test <"$here/fork-deploy.sh" || status=$?
-expect "broken image fails the deploy" "$status" 1
-expect "old version is healthy again" "$(healthy)" OK
-expect "old version is running" "$(version)" "$version_old"
-expect "old schema is restored" "$(query outline 'select count(*) from "SequelizeMeta"')" "$migrations_old"
-expect "data survives the rollback" "$(query outline "select count(*) from teams where name = 'Deploy test'")" 1
-expect "no rehearsal database is left" "$(databases 'outline_rehearsal%')" 0
+  status=0
+  bash -s -- outline-broken:test <"$here/fork-deploy.sh" || status=$?
+  expect "broken image fails the deploy" "$status" 1
+  expect "old version is healthy again" "$(healthy)" OK
+  expect "old version is running" "$(version)" "$version_old"
+  expect "old schema is restored" "$(query outline 'select count(*) from "SequelizeMeta"')" "$migrations_old"
+  expect "data survives the rollback" "$(query outline "select count(*) from teams where name = 'Deploy test'")" 1
+  expect "no rehearsal database is left" "$(databases 'outline_rehearsal%')" 0
+}
 
-export HEALTH_TIMEOUT=240
-bash -s -- "$image_new" <"$here/fork-deploy.sh"
-expect "new version is healthy" "$(healthy)" OK
-expect "new version is running" "$(version)" "$(docker run --rm "$image_new" node -p 'require("./package.json").version')"
-expect "data survives the update" "$(query outline "select count(*) from teams where name = 'Deploy test'")" 1
-expect "app shell is served" "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3015/)" 200
-expect "backup is kept" "$(find "$OUTLINE_BACKUP_DIR" -name 'outline-*.dump' | wc -l | tr -d ' ')" 2
-expect "no rehearsal database is left" "$(databases 'outline_rehearsal%')" 0
-repeat=$(bash -s -- "$image_new" <"$here/fork-deploy.sh")
-expect "second deploy is a no-op" "${repeat#* }" "already running $image_new"
+test_upgrade() {
+  export HEALTH_TIMEOUT=240
+  bash -s -- "$image_new" <"$here/fork-deploy.sh"
+  expect "new version is healthy" "$(healthy)" OK
+  expect "new version is running" "$(version)" "$(docker run --rm "$image_new" node -p 'require("./package.json").version')"
+  expect "data survives the update" "$(query outline "select count(*) from teams where name = 'Deploy test'")" 1
+  expect "app shell is served" "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3015/)" 200
+  expect "backup is kept" "$(find "$OUTLINE_BACKUP_DIR" -name 'outline-*.dump' | wc -l | tr -d ' ')" 1
+  expect "no rehearsal database is left" "$(databases 'outline_rehearsal%')" 0
+  repeat=$(bash -s -- "$image_new" <"$here/fork-deploy.sh")
+  expect "second deploy is a no-op" "${repeat#* }" "already running $image_new"
+}
+
+"test_$scenario"
