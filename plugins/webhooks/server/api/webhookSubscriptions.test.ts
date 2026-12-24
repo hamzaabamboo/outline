@@ -1,6 +1,7 @@
 import env from "@server/env";
 import {
   buildAdmin,
+  buildApiKey,
   buildUser,
   buildWebhookSubscription,
 } from "@server/test/factories";
@@ -32,7 +33,7 @@ describe("#webhookSubscriptions.list", () => {
   it("should return the webhook subscriptions for the user's team", async () => {
     const user = await buildAdmin();
     const webhookSubscriptions = await Promise.all(
-      Array(20)
+      Array(5)
         .fill(1)
         .map(() =>
           buildWebhookSubscription({
@@ -79,6 +80,41 @@ describe("#webhookSubscriptions.list", () => {
         webhook.name.toLowerCase().includes("webhook")
       )
     ).toBe(true);
+  });
+
+  it("should not return the secret to a read-only credential", async () => {
+    const user = await buildAdmin();
+    await buildWebhookSubscription({
+      createdById: user.id,
+      teamId: user.teamId,
+      secret: "super-secret",
+    });
+    const apiKey = await buildApiKey({ userId: user.id, scope: ["read"] });
+
+    const res = await server.post("/api/webhookSubscriptions.list", {
+      headers: { authorization: `Bearer ${apiKey.value}` },
+      body: {},
+    });
+    const body = await res.json();
+
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(1);
+    expect(body.data[0].secret).toBeUndefined();
+  });
+
+  it("should return the secret to a session", async () => {
+    const user = await buildAdmin();
+    await buildWebhookSubscription({
+      createdById: user.id,
+      teamId: user.teamId,
+      secret: "super-secret",
+    });
+
+    const res = await server.post("/api/webhookSubscriptions.list", user);
+    const body = await res.json();
+
+    expect(res.status).toEqual(200);
+    expect(body.data[0].secret).toEqual("super-secret");
   });
 
   it("should filter webhook subscriptions by query case-insensitively", async () => {
@@ -254,6 +290,51 @@ describe("#webhookSubscriptions.update", () => {
     expect(webhook.url).toEqual(url);
     expect(webhook.events).toEqual(events);
     expect(webhook.enabled).toEqual(true);
+  });
+
+  it("should preserve the signing secret when it is omitted", async () => {
+    const user = await buildAdmin();
+    const existingWebhook = await buildWebhookSubscription({
+      createdById: user.id,
+      teamId: user.teamId,
+      secret: "Test secret",
+    });
+
+    const res = await server.post("/api/webhookSubscriptions.update", user, {
+      body: {
+        id: existingWebhook.id,
+        name: "Updated webhook name",
+        url: existingWebhook.url,
+        events: existingWebhook.events,
+      },
+    });
+
+    expect(res.status).toEqual(200);
+    await existingWebhook.reload();
+    expect(existingWebhook.secret).toEqual("Test secret");
+  });
+
+  it("should clear the signing secret when it is empty", async () => {
+    const user = await buildAdmin();
+    const existingWebhook = await buildWebhookSubscription({
+      createdById: user.id,
+      teamId: user.teamId,
+      secret: "Test secret",
+    });
+
+    const res = await server.post("/api/webhookSubscriptions.update", user, {
+      body: {
+        id: existingWebhook.id,
+        name: existingWebhook.name,
+        url: existingWebhook.url,
+        events: existingWebhook.events,
+        secret: "",
+      },
+    });
+
+    expect(res.status).toEqual(200);
+    await existingWebhook.reload();
+    expect(existingWebhook.secret).toBeNull();
   });
 
   it("should update a webhook subscription without a signing secret", async () => {

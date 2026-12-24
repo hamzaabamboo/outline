@@ -10,6 +10,7 @@ import {
   buildCollection,
   buildAttachment,
   buildDocument,
+  buildTemplate,
   buildViewer,
 } from "@server/test/factories";
 import { getTestServer } from "@server/test/support";
@@ -165,6 +166,48 @@ describe("#attachments.create", () => {
         },
       });
       expect(res.status).toEqual(200);
+    });
+
+    it("should allow attachment creation for templates the user can manage", async () => {
+      const user = await buildAdmin();
+      const template = await buildTemplate({
+        teamId: user.teamId,
+        userId: user.id,
+      });
+
+      const res = await server.post("/api/attachments.create", user, {
+        body: {
+          name: "test.png",
+          contentType: "image/png",
+          size: 1000,
+          documentId: template.id,
+          preset: AttachmentPreset.DocumentAttachment,
+        },
+      });
+      expect(res.status).toEqual(200);
+    });
+
+    it("should not allow attachment creation for templates the user cannot manage", async () => {
+      const user = await buildUser();
+      const collection = await buildCollection({
+        teamId: user.teamId,
+        permission: CollectionPermission.ReadWrite,
+      });
+      const template = await buildTemplate({
+        teamId: user.teamId,
+        collectionId: collection.id,
+      });
+
+      const res = await server.post("/api/attachments.create", user, {
+        body: {
+          name: "test.png",
+          contentType: "image/png",
+          size: 1000,
+          documentId: template.id,
+          preset: AttachmentPreset.DocumentAttachment,
+        },
+      });
+      expect(res.status).toEqual(403);
     });
 
     it("should create a private document attachment when S3 object ACLs are disabled", async () => {
@@ -472,6 +515,28 @@ describe("#attachments.create", () => {
   });
 });
 
+describe("#attachments.createFromUrl", () => {
+  it("should fail and remove the attachment when the download fails", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      teamId: user.teamId,
+      userId: user.id,
+    });
+    const id = randomUUID();
+
+    const res = await server.post("/api/attachments.createFromUrl", user, {
+      body: {
+        id,
+        url: "https://example.com/missing.png",
+        documentId: document.id,
+      },
+    });
+
+    expect(res.status).toEqual(400);
+    expect(await Attachment.findByPk(id)).toBeNull();
+  });
+});
+
 describe("#attachments.delete", () => {
   it("should require authentication", async () => {
     const res = await server.post("/api/attachments.delete");
@@ -611,6 +676,22 @@ describe("#attachments.redirect", () => {
       redirect: "manual",
     });
     expect(res.status).toEqual(302);
+  });
+
+  it("should not cache the redirect for longer than the signed URL is valid", async () => {
+    const user = await buildUser();
+    const attachment = await buildAttachment({
+      teamId: user.teamId,
+      userId: user.id,
+    });
+    const res = await server.post("/api/attachments.redirect", user, {
+      body: {
+        id: attachment.id,
+      },
+      redirect: "manual",
+    });
+    expect(res.status).toEqual(302);
+    expect(res.headers.get("Cache-Control")).toEqual("max-age=150, immutable");
   });
 
   it("should return a redirect for the attachment if id supplied via query params", async () => {

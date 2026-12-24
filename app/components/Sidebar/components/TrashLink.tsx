@@ -3,15 +3,21 @@ import { TrashIcon } from "outline-icons";
 import { useTranslation } from "react-i18next";
 import DocumentDelete from "~/scenes/DocumentDelete";
 import { DialogTitle } from "~/components/DialogTitle";
+import { useComputed } from "~/hooks/useComputed";
 import useStores from "~/hooks/useStores";
 import * as Scenes from "~/routes/scenes";
 import { trashPath } from "~/utils/routeHelpers";
-import { type DragObject, useDropRef } from "../hooks/useDragAndDrop";
+import { useDropRef } from "~/components/DragAndDrop";
+import type { DragObject } from "../hooks/useDragAndDrop";
 import SidebarLink from "./SidebarLink";
 
 function TrashLink() {
   const { policies, dialogs, documents } = useStores();
   const { t } = useTranslation();
+  const isActiveDocumentDeleted = useComputed(
+    () => !!documents.active?.isDeleted,
+    [documents]
+  );
 
   const [{ isDocumentDropping }, dropToTrashRef] = useDropRef({
     accept: "document",
@@ -52,7 +58,7 @@ function TrashLink() {
         icon={<TrashIcon open={isDocumentDropping} />}
         exact={false}
         label={t("Trash")}
-        active={documents.active?.isDeleted}
+        active={isActiveDocumentDeleted}
         isActiveDrop={isDocumentDropping}
       />
     </div>

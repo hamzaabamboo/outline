@@ -1,4 +1,5 @@
 import { createReadStream } from "node:fs";
+import { subMinutes } from "date-fns";
 import path from "node:path";
 import type { File } from "formidable";
 import type {
@@ -104,6 +105,16 @@ class Attachment extends IdModel<
   }
 
   /**
+   * Get part of the contents of this attachment as a readable stream.
+   *
+   * @param range the bytes to read, the end is inclusive.
+   * @returns the stream, or null if the file is not available.
+   */
+  getStream(range: { start: number; end: number }) {
+    return FileStorage.getFileStream(this.key, range);
+  }
+
+  /**
    * Get the contents of this attachment as a buffer.
    */
   get buffer() {
@@ -154,6 +165,23 @@ class Attachment extends IdModel<
       key: this.key,
       acl: this.acl,
     });
+  }
+
+  /**
+   * Record that the attachment was accessed. The write happens at most once
+   * every five minutes.
+   *
+   * @returns A promise resolving to the attachment.
+   */
+  async updateAccessedAt() {
+    const fiveMinutesAgo = subMinutes(new Date(), 5);
+
+    if (this.lastAccessedAt && this.lastAccessedAt >= fiveMinutesAgo) {
+      return this;
+    }
+
+    this.lastAccessedAt = new Date();
+    return this.save({ silent: true });
   }
 
   // hooks

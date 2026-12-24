@@ -1,4 +1,4 @@
-import * as VisuallyHidden from "@radix-ui/react-visually-hidden";
+import * as VisuallyHidden from "radix-ui/visually-hidden";
 import { v4 as uuidv4 } from "uuid";
 import type { Transition } from "framer-motion";
 import { m } from "framer-motion";
@@ -411,7 +411,7 @@ function CommentForm({
                   {t("Cancel")}
                 </ButtonSmall>
               </HStack>
-              <Tooltip content={t("Upload image")} placement="top">
+              <Tooltip content={t("Upload image")}>
                 <NudeButton onClick={handleImageUpload}>
                   <ImageIcon color={theme.textTertiary} />
                 </NudeButton>

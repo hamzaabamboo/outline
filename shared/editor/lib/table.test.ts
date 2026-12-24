@@ -1,13 +1,17 @@
 import { Schema } from "prosemirror-model";
+import TableCell from "../nodes/TableCell";
 import { TableMap } from "prosemirror-tables";
 import { doc, table, td, tr } from "@shared/test/editor";
 import {
+  cellWidget,
   getCellAttrs,
   getCellSpan,
   getCellsStartingInColumn,
   getCellsStartingInRow,
   isValidCellAlignment,
   isValidCellMarks,
+  isValidCellSpan,
+  setCellAttrs,
 } from "./table";
 
 const schema = new Schema({
@@ -22,6 +26,18 @@ const schema = new Schema({
     strong: {},
     em: {},
   },
+});
+
+describe("isValidCellSpan", () => {
+  it("accepts positive integers up to the maximum span", () => {
+    expect(isValidCellSpan(1)).toBe(true);
+    expect(isValidCellSpan(1000)).toBe(true);
+  });
+
+  it("rejects spans that are too large", () => {
+    expect(isValidCellSpan(1001)).toBe(false);
+    expect(isValidCellSpan(50_000_000)).toBe(false);
+  });
 });
 
 describe("isValidCellAlignment", () => {
@@ -113,10 +129,19 @@ describe("isValidCellMarks", () => {
     ).toBe(false);
   });
 
-  it("rejects a background mark with a non-hex color", () => {
+  it("accepts a background mark with a preset value", () => {
     expect(
       isValidCellMarks(
         [{ type: "background", attrs: { color: "red" } }],
+        schema
+      )
+    ).toBe(true);
+  });
+
+  it("rejects a background mark with a color that is not a preset or hex", () => {
+    expect(
+      isValidCellMarks(
+        [{ type: "background", attrs: { color: "teal" } }],
         schema
       )
     ).toBe(false);
@@ -191,13 +216,38 @@ describe.runIf(typeof document !== "undefined")("getCellAttrs", () => {
     ]);
   });
 
-  it("reads a background styled by an external application", () => {
-    expect(cell({ style: "background-color: #93c47d" }).marks).toEqual([
-      { type: "background", attrs: { color: "#93c47d" } },
+  it("reads a preset background styled by an external application", () => {
+    expect(cell({ style: "background-color: #FDEA9B" }).marks).toEqual([
+      { type: "background", attrs: { color: "yellow" } },
     ]);
-    expect(cell({ style: "background: yellow" }).marks).toEqual([
-      { type: "background", attrs: { color: "#ffff00" } },
-    ]);
+    expect(
+      cell({ style: "background-color: rgba(253, 234, 155, 0.35)" }).marks
+    ).toEqual([{ type: "background", attrs: { color: "yellow" } }]);
+  });
+
+  it("ignores a background that is not a preset", () => {
+    expect(cell({ style: "background-color: #93c47d" }).marks).toBeUndefined();
+    expect(cell({ style: "background: yellow" }).marks).toBeUndefined();
+  });
+
+  it("reads valid spans and falls back to 1 for invalid spans", () => {
+    expect(cell({ colspan: "2", rowspan: "3" })).toMatchObject({
+      colspan: 2,
+      rowspan: 3,
+    });
+    expect(cell({})).toMatchObject({ colspan: 1, rowspan: 1 });
+    expect(cell({ colspan: "0", rowspan: "0" })).toMatchObject({
+      colspan: 1,
+      rowspan: 1,
+    });
+    expect(cell({ colspan: "1.5", rowspan: "abc" })).toMatchObject({
+      colspan: 1,
+      rowspan: 1,
+    });
+    expect(cell({ colspan: "50000000", rowspan: "50000000" })).toMatchObject({
+      colspan: 1,
+      rowspan: 1,
+    });
   });
 
   it("ignores near-white and transparent cell backgrounds", () => {
@@ -206,6 +256,59 @@ describe.runIf(typeof document !== "undefined")("getCellAttrs", () => {
       undefined
     );
     expect(cell({}).marks).toBe(undefined);
+  });
+});
+
+describe("setCellAttrs", () => {
+  const cellWithWidth = (width: number) =>
+    doc([table([tr([td("A", { colwidth: [width] })])])])
+      .child(0)
+      .child(0)
+      .child(0);
+
+  it("marks cells in narrow columns", () => {
+    expect(setCellAttrs(cellWithWidth(60))["data-narrow"]).toBe("true");
+    expect(setCellAttrs(cellWithWidth(200))["data-narrow"]).toBeUndefined();
+  });
+
+  it("sums the widths of merged columns", () => {
+    const cell = doc([
+      table([tr([td("A", { colspan: 2, colwidth: [60, 200] })])]),
+    ])
+      .child(0)
+      .child(0)
+      .child(0);
+    expect(setCellAttrs(cell)["data-narrow"]).toBeUndefined();
+  });
+
+  const yellow = TableCell.presetColors.find((p) => p.value === "yellow")!;
+
+  const cellWithBackground = (color: string) =>
+    doc([
+      table([
+        tr([td("A", { marks: [{ type: "background", attrs: { color } }] })]),
+      ]),
+    ])
+      .child(0)
+      .child(0)
+      .child(0);
+
+  it("renders a preset background with its theme variable", () => {
+    expect(setCellAttrs(cellWithBackground("yellow")).style).toEqual(
+      `--cell-bg-color: var(--cell-background-yellow, ${yellow.light}); --cell-text-color: initial;`
+    );
+  });
+
+  it("renders a preset background that an earlier version stored as hex", () => {
+    expect(setCellAttrs(cellWithBackground("#fdea9bb3"))).toEqual(
+      setCellAttrs(cellWithBackground("yellow"))
+    );
+  });
+
+  it("renders a custom background with a readable text color", () => {
+    expect(setCellAttrs(cellWithBackground("#123456")).style).toEqual(
+      "--cell-bg-color: #123456; --cell-text-color: #fff;"
+    );
   });
 });
 
@@ -240,5 +343,18 @@ describe("getCellSpan", () => {
       cell(2, 1),
     ]);
     expect(getCellsStartingInColumn(map, 2)).toEqual([cell(1, 2), cell(2, 2)]);
+  });
+});
+
+describe("cellWidget", () => {
+  it("places the widget at the start of the cell, before its content", () => {
+    const toDOM = () => {
+      throw new Error("Not rendered");
+    };
+    const widget = cellWidget(1, toDOM, { key: "grip" });
+
+    expect(widget.from).toBe(2);
+    expect(widget.spec.side).toBe(-1);
+    expect(widget.spec.key).toBe("grip");
   });
 });

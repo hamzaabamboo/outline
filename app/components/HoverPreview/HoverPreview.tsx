@@ -122,7 +122,7 @@ const HoverPreviewDesktop = observer(
             <Animate
               initial={{
                 opacity: 0,
-                y: -20,
+                y: -8,
                 filter: "blur(5px)",
                 pointerEvents: "none",
               }}
@@ -183,6 +183,8 @@ const HoverPreviewDesktop = observer(
                   labels={data.labels}
                   state={data.state}
                   createdAt={data.createdAt}
+                  assignee={data.assignee}
+                  dueDate={data.dueDate}
                 />
               ) : data.type === UnfurlResourceType.PR ? (
                 <HoverPreviewPullRequest

@@ -1,4 +1,5 @@
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 import fs from "fs-extra";
 import { buildZip } from "@server/test/support";
 import { DocumentConverter } from "./DocumentConverter";
@@ -22,6 +23,14 @@ const BASIC_BUNDLE = {
   "Note.textbundle/text.markdown":
     "# My Note\n\nHello world!\n\n![a photo](assets/image.png)\n",
   "Note.textbundle/assets/image.png": PNG_PIXEL,
+};
+
+/** The smallest set of parts that mammoth can convert. */
+const MINIMAL_DOCX = {
+  "_rels/.rels":
+    '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+  "word/document.xml":
+    '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello world</w:t></w:r></w:p></w:body></w:document>',
 };
 
 describe("DocumentConverter", () => {
@@ -101,6 +110,20 @@ Jane,24,LA,`;
         expect(result.text).not.toContain("| city | |");
       });
 
+      it("should trim many trailing empty columns", async () => {
+        const commas = ",".repeat(200_000);
+        const csv = `name,age${commas}\nJohn,25${commas}`;
+
+        const result = await DocumentConverter.convert(
+          csv,
+          "test.csv",
+          "text/csv"
+        );
+
+        expect(result.text).toContain("| name | age |");
+        expect(result.text).toMatch(/\| John \| 25\s*\|$/);
+      });
+
       it("should preserve intentionally empty cells at end of rows", async () => {
         const csv = `name,age,city
 John,25,NYC
@@ -166,6 +189,124 @@ John,25`;
         const result = await DocumentConverter.convert(txt, "test.txt", "");
 
         expect(result.text).toContain("Plain text content");
+      });
+    });
+
+    describe("docx", () => {
+      it("should reject a file that is not a Word document as an import error", async () => {
+        await expect(
+          DocumentConverter.convert(
+            Buffer.from("not a word document"),
+            "test.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          )
+        ).rejects.toMatchObject({
+          id: "import_error",
+          message: "The Word document could not be read",
+        });
+      });
+
+      it("should convert a Word document", async () => {
+        const result = await DocumentConverter.convert(
+          await fixture("images.docx"),
+          "images.docx",
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+
+        expect(result.text.length).toBeGreaterThan(0);
+      });
+
+      it("should reject a Word document that is too large when uncompressed", async () => {
+        // The main part is found through relationships, so any name is valid.
+        const docx = await buildZip({
+          "word/media/image1.png": "a".repeat(11 * 1024 * 1024),
+        });
+
+        await expect(
+          DocumentConverter.convert(
+            docx,
+            "test.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          )
+        ).rejects.toMatchObject({
+          id: "import_error",
+          message: "The Word document is too large to import when uncompressed",
+        });
+      });
+
+      it("should reject a Word document with too much XML", async () => {
+        // Random text compresses poorly, so it stays under the expansion limit.
+        const docx = await buildZip({
+          ...MINIMAL_DOCX,
+          "word/document.xml": randomBytes(8 * 1024 * 1024).toString("base64"),
+        });
+
+        await expect(
+          DocumentConverter.convert(
+            docx,
+            "test.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          )
+        ).rejects.toMatchObject({
+          id: "import_error",
+          message: "The Word document is too large to import when uncompressed",
+        });
+      });
+
+      it("should not read embedded objects in a Word document", async () => {
+        const docx = await buildZip({
+          ...MINIMAL_DOCX,
+          "word/embeddings/object1.bin": "a".repeat(11 * 1024 * 1024),
+        });
+
+        const result = await DocumentConverter.convert(
+          docx,
+          "test.docx",
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+
+        expect(result.text).toContain("Hello world");
+      });
+
+      it("should reject a Word document whose entries share stored data", async () => {
+        // One stored entry, then many directory records that point to it.
+        const data = Buffer.alloc(100_000, "a");
+        const local = Buffer.alloc(30 + 1);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt32LE(data.length, 18);
+        local.writeUInt32LE(data.length, 22);
+        local.writeUInt16LE(1, 26);
+        local.write("a", 30);
+
+        const records = Array.from({ length: 200 }, (_, i) => {
+          const name = `word/media/${i}.bin`;
+          const record = Buffer.alloc(46 + name.length);
+          record.writeUInt32LE(0x02014b50, 0);
+          record.writeUInt32LE(data.length, 20);
+          record.writeUInt32LE(data.length, 24);
+          record.writeUInt16LE(name.length, 28);
+          record.write(name, 46);
+          return record;
+        });
+        const directory = Buffer.concat(records);
+
+        const end = Buffer.alloc(22);
+        end.writeUInt32LE(0x06054b50, 0);
+        end.writeUInt16LE(records.length, 8);
+        end.writeUInt16LE(records.length, 10);
+        end.writeUInt32LE(directory.length, 12);
+        end.writeUInt32LE(local.length + data.length, 16);
+
+        await expect(
+          DocumentConverter.convert(
+            Buffer.concat([local, data, directory, end]),
+            "test.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          )
+        ).rejects.toMatchObject({
+          id: "import_error",
+          message: "The Word document is too large to import when uncompressed",
+        });
       });
     });
 
@@ -239,6 +380,35 @@ John,25`;
         expect(result.title).toEqual("My Title");
         expect(result.text).toContain("Content here");
       });
+
+      it("should convert elements without a style property", async () => {
+        const html =
+          "<p>Before <math><mi>x</mi></math> <u>after</u></p><p><span style='text-decoration: underline'>styled</span></p>";
+        const result = await DocumentConverter.convert(
+          html,
+          "test.html",
+          "text/html"
+        );
+
+        expect(result.text).toContain("Before");
+        expect(result.text).toContain("__after__");
+        expect(result.text).toContain("__styled__");
+      });
+
+      it("should convert pre blocks to code blocks", async () => {
+        const code = 'def greet(name):\n    print("hello", name)\n    return 1';
+        const html = `<pre><code><span>def</span> greet(name):\n    print("hello", name)\n    return 1</code></pre><pre>a = 1\n  b = 2</pre><pre><code>c = 3</code>\n<code>d = 4</code></pre>`;
+        const result = await DocumentConverter.convert(
+          html,
+          "test.html",
+          "text/html"
+        );
+
+        expect(result.text).toMatch(/```\w*\n/);
+        expect(result.text).toContain(code + "\n```");
+        expect(result.text).toContain("a = 1\n  b = 2\n```");
+        expect(result.text).toContain("c = 3\nd = 4\n```");
+      });
     });
 
     describe("mhtml", () => {
@@ -269,6 +439,36 @@ John,25`;
 
         expect(result.title).toEqual("Heading 1");
         expect(result.text).toContain("Text paragraph with a logo below");
+      });
+
+      it("should not inline a part when its references exceed the size budget", async () => {
+        const content = [
+          "MIME-Version: 1.0",
+          'Content-Type: multipart/related; boundary="B"',
+          "",
+          "--B",
+          "Content-Type: text/html",
+          "Content-Location: http://x/index.html",
+          "",
+          `<html><body><p>${"q".repeat(60_000)}</p></body></html>`,
+          "--B",
+          "Content-Type: image/png",
+          "Content-Transfer-Encoding: base64",
+          "Content-Location: q",
+          "",
+          Buffer.alloc(1024).toString("base64"),
+          "--B--",
+          "",
+        ].join("\r\n");
+
+        const result = await DocumentConverter.convert(
+          content,
+          "amplify.mhtml",
+          "multipart/related"
+        );
+
+        expect(result.text).not.toContain("data:image/png");
+        expect(result.text).toContain("q".repeat(1000));
       });
 
       it("should throw a clean error for a malformed archive", async () => {
@@ -385,7 +585,7 @@ John,25`;
         expect(result.text).toContain("Content here");
       });
 
-      it("should convert frontmatter to yaml codeblock", async () => {
+      it("should remove frontmatter from the body", async () => {
         const md = `---
 title: Test Document
 date: 2024-01-15
@@ -401,16 +601,106 @@ Content after frontmatter`;
           "text/markdown"
         );
 
-        // Frontmatter should be converted to a YAML codeblock
-        expect(result.text).toContain("```yaml");
-        expect(result.text).toContain("title: Test Document");
-        expect(result.text).toContain("date: 2024-01-15");
-        expect(result.text).toContain("tags: [test, markdown]");
-        expect(result.text).toContain("```");
-        // Content should still be present
+        expect(result.text).not.toContain("```yaml");
+        expect(result.text).not.toContain("title: Test Document");
+        expect(result.text).not.toContain("date: 2024-01-15");
         expect(result.text).toContain("Content after frontmatter");
-        // H1 should be extracted as title
+        // Frontmatter title is authoritative, the heading stays in the body
+        expect(result.title).toEqual("Test Document");
+        expect(result.text).toContain("# My Title");
+      });
+
+      it("should extract title from frontmatter", async () => {
+        const md = `---
+type: Runbook
+title: Weekly Active Users
+tags: [metrics]
+---
+
+# A heading that is content
+
+Body content`;
+        const result = await DocumentConverter.convert(
+          md,
+          "weekly_active_users.md",
+          "text/markdown"
+        );
+
+        expect(result.title).toEqual("Weekly Active Users");
+        // The heading is content, not the title, so it stays in the body
+        expect(result.text).toContain("A heading that is content");
+        expect(result.text).not.toContain("type: Runbook");
+      });
+
+      it("should extract a leading emoji in the frontmatter title as icon", async () => {
+        const md = `---
+title: 📈 Metrics
+---
+
+Body content`;
+        const result = await DocumentConverter.convert(
+          md,
+          "metrics.md",
+          "text/markdown"
+        );
+
+        expect(result.title).toEqual("Metrics");
+        expect(result.icon).toEqual("📈");
+      });
+
+      it("should fall back to H1 title when frontmatter has no title", async () => {
+        const md = `---
+type: Runbook
+---
+
+# My Title
+
+Body content`;
+        const result = await DocumentConverter.convert(
+          md,
+          "test.md",
+          "text/markdown"
+        );
+
         expect(result.title).toEqual("My Title");
+      });
+
+      it("should prefer frontmatter title even when extractTitle is false", async () => {
+        const md = `---
+title: Frontmatter Title
+---
+
+# Heading Title
+
+Body content`;
+        const result = await DocumentConverter.convert(
+          md,
+          "test.md",
+          "text/markdown",
+          { extractTitle: false }
+        );
+
+        expect(result.title).toEqual("Frontmatter Title");
+        expect(result.text).toContain("# Heading Title");
+      });
+
+      it("should remove a leading H1 that repeats the frontmatter title", async () => {
+        const md = `---
+title: Weekly Active Users
+---
+
+# Weekly Active Users
+
+Body content`;
+        const result = await DocumentConverter.convert(
+          md,
+          "weekly_active_users.md",
+          "text/markdown"
+        );
+
+        expect(result.title).toEqual("Weekly Active Users");
+        expect(result.text).not.toContain("# Weekly Active Users");
+        expect(result.text).toContain("Body content");
       });
 
       it("should handle markdown without frontmatter", async () => {
@@ -436,13 +726,11 @@ title: Only Frontmatter
           "text/markdown"
         );
 
-        expect(result.text).toContain("```yaml");
-        expect(result.text).toContain("title: Only Frontmatter");
-        expect(result.text).toContain("```");
-        expect(result.title).toEqual("");
+        expect(result.doc.textContent).toEqual("");
+        expect(result.title).toEqual("Only Frontmatter");
       });
 
-      it("should not convert incomplete frontmatter", async () => {
+      it("should not remove incomplete frontmatter", async () => {
         const md = `---
 title: Test
 Content without closing delimiter`;
@@ -452,12 +740,10 @@ Content without closing delimiter`;
           "text/markdown"
         );
 
-        // Should not convert as it's not proper frontmatter
-        expect(result.text).not.toContain("```yaml");
         expect(result.text).toContain("title: Test");
       });
 
-      it("should not convert frontmatter if not at start", async () => {
+      it("should not remove frontmatter if not at start", async () => {
         const md = `# Title
 
 Some content
@@ -473,8 +759,7 @@ More content`;
           "text/markdown"
         );
 
-        // Should not convert as frontmatter must be at the start
-        expect(result.text).not.toContain("```yaml");
+        expect(result.text).toContain("title: Test");
       });
 
       it("should handle invalid YAML in frontmatter", async () => {
@@ -489,8 +774,7 @@ Content`;
           "text/markdown"
         );
 
-        // Should not convert invalid YAML
-        expect(result.text).not.toContain("```yaml");
+        expect(result.text).toContain("invalid: yaml: content: here");
       });
     });
 

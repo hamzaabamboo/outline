@@ -2,9 +2,13 @@ import type { Location, LocationDescriptor } from "history";
 import { observer } from "mobx-react";
 import { PlusIcon } from "outline-icons";
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { mergeRefs } from "react-merge-refs";
 import type { match } from "react-router";
+import styled from "styled-components";
+import { s } from "@shared/styles";
+import { isTouchDevice } from "@shared/utils/browser";
 import { CollectionValidation, DocumentValidation } from "@shared/validations";
 import type Collection from "~/models/Collection";
 import EditableTitle, { type RefHandle } from "~/components/EditableTitle";
@@ -15,10 +19,11 @@ import Tooltip from "~/components/Tooltip";
 import useBoolean from "~/hooks/useBoolean";
 import { ActionContextProvider } from "~/hooks/useActionContext";
 import DropToImport from "./DropToImport";
-import Relative from "./Relative";
 import SidebarLink from "./SidebarLink";
+import { StaticLink } from "./StaticLink";
 import type { SidebarContextType } from "./SidebarContext";
 import { useSidebarContext } from "./SidebarContext";
+import { useSidebarNavigation } from "./SidebarNavigation";
 import type { ActionWithChildren } from "~/types";
 
 export type CollectionRowProps = {
@@ -74,15 +79,18 @@ export type CollectionRowProps = {
   /** Depth of the inline new-child SidebarLink. Defaults to one level below the row. */
   newChildDepth?: number;
 
-  /** Ref forwarded to the outer Relative; for drag hover timers. */
-  parentRef?: React.Ref<HTMLDivElement>;
+  /** Ref forwarded to the outer Relative; for drag hover timers and keyboard navigation. */
+  parentRef: React.RefObject<HTMLDivElement | null>;
   /** Drop target connector for "change collection" / reorder. */
   dropRef?: React.Ref<HTMLDivElement>;
   /** Whether the row is an active drop target (visual highlight). */
   isActiveDropTarget?: boolean;
 
-  /** Content rendered after the row (e.g. CollectionLinkChildren). */
-  children?: React.ReactNode;
+  /**
+   * Renders the content after the row (e.g. CollectionLinkChildren), given the
+   * inline new document input to show above the child documents.
+   */
+  children: (newChild: React.ReactNode) => React.ReactNode;
 };
 
 function CollectionRow({
@@ -143,7 +151,9 @@ function CollectionRow({
       try {
         newChildTitleRef.current?.setIsEditing(false);
         await onCreateChild(value);
-        closeAddingNewChild();
+
+        // Remove the input in the same paint as the new tree item.
+        flushSync(closeAddingNewChild);
       } catch (_err) {
         newChildTitleRef.current?.setIsEditing(true);
       }
@@ -161,7 +171,7 @@ function CollectionRow({
 
   const labelElement = canEdit ? (
     <EditableTitle
-      title={labelText ?? collection.name}
+      title={labelText ?? collection.displayName}
       onSubmit={onTitleChange ?? (async () => undefined)}
       isEditing={isEditing}
       onEditing={setIsEditing}
@@ -170,19 +180,25 @@ function CollectionRow({
       ref={editableTitleRef}
     />
   ) : (
-    collection.name
+    collection.displayName
   );
 
   const iconElement = icon ?? (
     <CollectionIcon collection={collection} expanded={expanded} />
   );
 
-  const hasMenuContent = Boolean(menu) || canCreateChild;
+  // Touch devices cannot hover to reveal the actions, so the new doc button
+  // stays on screen in place of the other actions.
+  const isTouch = isTouchDevice();
+  const showCreateChild = isTouch && !!canCreateChild && !isEditing;
+  const rowMenu = isTouch ? undefined : menu;
+
+  const hasMenuContent = Boolean(rowMenu) || canCreateChild;
   const menuVisible = hasMenuContent && !isEditing;
   const menuElement = menuVisible ? (
     <Fade>
       {canCreateChild && (
-        <Tooltip content={t("New doc")} delay={500}>
+        <Tooltip content={t("New doc")}>
           <NudeButton
             aria-label={t("New nested document")}
             onClick={handleAddChild}
@@ -191,7 +207,7 @@ function CollectionRow({
           </NudeButton>
         </Tooltip>
       )}
-      {menu}
+      {rowMenu}
     </Fade>
   ) : undefined;
 
@@ -203,10 +219,23 @@ function CollectionRow({
     [parentRef, dropRef]
   );
 
+  const getNavigationItems = React.useCallback(
+    () => [
+      {
+        id: collection.id,
+        url: collection.path,
+        title: collection.displayName,
+        sidebarContext,
+        collapsedChildren: expanded ? undefined : collection.sortedDocuments,
+      },
+    ],
+    [collection, sidebarContext, expanded]
+  );
+  useSidebarNavigation(parentRef, getNavigationItems);
+
   const sidebarLinkElement = (
     <SidebarLink
-      // @ts-expect-error react-router type is wrong, string component is fine.
-      component={isEditing ? "div" : undefined}
+      component={isEditing ? StaticLink : undefined}
       depth={depth}
       to={to}
       onClick={onClick}
@@ -220,7 +249,7 @@ function CollectionRow({
       label={labelElement}
       ellipsis={!isEditing}
       exact={false}
-      $showActions={menuOpen}
+      $showActions={menuOpen || showCreateChild}
       menu={menuElement}
     />
   );
@@ -229,33 +258,63 @@ function CollectionRow({
     <ActionContextProvider
       value={{ activeModels: [collection], sidebarContext }}
     >
-      <Relative ref={mergedRef}>
+      <StickyRow ref={mergedRef}>
         <DropToImport collectionId={collection.id}>
           {sidebarLinkElement}
         </DropToImport>
-      </Relative>
-      {isAddingNewChild && onCreateChild && (
-        <SidebarLink
-          isActive={() => true}
-          depth={newChildDepth ?? Math.max(depth + 1, 2)}
-          ellipsis={false}
-          label={
-            <EditableTitle
-              title=""
-              canUpdate
-              isEditing
-              placeholder={`${t("New doc")}…`}
-              onCancel={closeAddingNewChild}
-              onSubmit={handleNewChildSubmit}
-              maxLength={DocumentValidation.maxTitleLength}
-              ref={newChildTitleRef}
-            />
-          }
-        />
+        <StuckFade aria-hidden />
+      </StickyRow>
+      {children(
+        isAddingNewChild && onCreateChild ? (
+          <SidebarLink
+            isActive={() => true}
+            depth={newChildDepth ?? Math.max(depth + 1, 2)}
+            ellipsis={false}
+            label={
+              <EditableTitle
+                title=""
+                canUpdate
+                isEditing
+                placeholder={`${t("New doc")}…`}
+                onCancel={closeAddingNewChild}
+                onSubmit={handleNewChildSubmit}
+                maxLength={DocumentValidation.maxTitleLength}
+                ref={newChildTitleRef}
+              />
+            }
+          />
+        ) : undefined
       )}
-      {children}
     </ActionContextProvider>
   );
 }
+
+// Keeps the collection visible while scrolling through its documents.
+const StickyRow = styled.div`
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: ${s("sidebarBackground")};
+  container-type: scroll-state;
+`;
+
+// Softens the documents that scroll under the collection row while it is stuck.
+const StuckFade = styled.div`
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 20px;
+  pointer-events: none;
+  background: linear-gradient(${s("sidebarBackground")}, transparent);
+  backdrop-filter: blur(2px);
+  mask-image: linear-gradient(black, transparent);
+  opacity: 0;
+  transition: opacity 100ms ease-in-out;
+
+  @container scroll-state(stuck: top) {
+    opacity: 1;
+  }
+`;
 
 export default observer(CollectionRow);

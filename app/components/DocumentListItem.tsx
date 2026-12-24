@@ -3,9 +3,9 @@ import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { mergeRefs } from "react-merge-refs";
 import { Link } from "react-router-dom";
-import { CheckmarkIcon, DocumentIcon } from "outline-icons";
+import { CheckmarkIcon } from "outline-icons";
 import styled, { css, useTheme } from "styled-components";
-import breakpoint from "styled-components-breakpoint";
+import { breakpoint } from "@shared/styles/breakpoint";
 import EventBoundary from "@shared/components/EventBoundary";
 import Icon from "@shared/components/Icon";
 import { s, hover } from "@shared/styles";
@@ -32,6 +32,9 @@ import { useDocumentMenuAction } from "~/hooks/useDocumentMenuAction";
 import { ContextMenu } from "./Menu/ContextMenu";
 import { useDocumentActiveModels } from "~/hooks/useDocumentActiveModels";
 import { useRovingTabIndex } from "~/hooks/useRovingTabIndex";
+import useClickIntent from "~/hooks/useClickIntent";
+import { preloadEditor } from "~/routes/scenes";
+import { DocumentIcon } from "~/components/Icons/DocumentIcon";
 
 type Props = {
   document: Document;
@@ -70,6 +73,7 @@ function DocumentListItem(props: Props) {
   }
 
   const { focused, ...rovingTabIndex } = useRovingTabIndex(itemRef, false);
+  const { handleMouseEnter, handleMouseLeave } = useClickIntent(preloadEditor);
 
   const {
     document,
@@ -151,8 +155,20 @@ function DocumentListItem(props: Props) {
     }
   }, [isInteractive]);
 
+  // Remounting the link during a tap makes iOS treat the tap as a hover.
+  const handlePointerEnter = (event: React.PointerEvent<HTMLAnchorElement>) => {
+    if (event.pointerType === "mouse") {
+      setIsInteractive(true);
+    }
+  };
+
+  // A tap also focuses the link, only keyboard focus is safe to remount on.
   const handleFocusCapture = (event: React.FocusEvent<HTMLAnchorElement>) => {
-    if (!isInteractive && event.target === event.currentTarget) {
+    if (
+      !isInteractive &&
+      event.target === event.currentTarget &&
+      event.target.matches(":focus-visible")
+    ) {
       restoreFocus.current = true;
       setIsInteractive(true);
     }
@@ -170,7 +186,7 @@ function DocumentListItem(props: Props) {
         pathname: documentPath(document),
         search: highlight ? `?q=${encodeURIComponent(highlight)}` : undefined,
         state: {
-          title: document.titleWithDefault,
+          title: document.displayTitle,
           sidebarContext,
         },
       }}
@@ -178,7 +194,9 @@ function DocumentListItem(props: Props) {
       {...rovingTabIndex}
       onClick={handleLinkClick}
       onMouseDown={handleLinkMouseDown}
-      onPointerEnter={() => setIsInteractive(true)}
+      onPointerEnter={handlePointerEnter}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
       onFocusCapture={handleFocusCapture}
     >
       <Flex gap={4} auto>
@@ -204,7 +222,7 @@ function DocumentListItem(props: Props) {
               />
             ) : (
               <DocumentIcon
-                outline={document.isDraft}
+                empty={document.isEmpty}
                 color={theme.textSecondary}
               />
             )}
@@ -213,7 +231,7 @@ function DocumentListItem(props: Props) {
         <Content>
           <Heading dir={document.dir}>
             <Title
-              text={document.titleWithDefault}
+              text={document.displayTitle}
               highlight={highlight}
               dir={document.dir}
             />
@@ -223,7 +241,7 @@ function DocumentListItem(props: Props) {
             {document.isDraft &&
               showDraft &&
               (isInteractive ? (
-                <Tooltip content={t("Only visible to you")} placement="top">
+                <Tooltip content={t("Only visible to you")}>
                   <Badge>{t("Draft")}</Badge>
                 </Tooltip>
               ) : (
@@ -250,6 +268,8 @@ function DocumentListItem(props: Props) {
             showPublished={showPublished}
             showParentDocuments={showParentDocuments}
             showLastViewed
+            // Inside a collection its owners are shown in the header instead.
+            ownerIds={showCollection ? document.allOwnerIds : document.ownerIds}
           />
         </Content>
       </Flex>
@@ -367,7 +387,6 @@ const DocumentLink = styled(Link)<{
   padding: 6px 8px;
   border-radius: 8px;
   max-height: 50vh;
-  width: calc(100vw - 8px);
   cursor: var(--pointer);
   transition: opacity 250ms ease;
   opacity: ${(props) => (props.$isDragging ? 0.1 : 1)};
@@ -375,10 +394,6 @@ const DocumentLink = styled(Link)<{
   &:focus-visible {
     outline: none;
   }
-
-  ${breakpoint("tablet")`
-    width: auto;
-  `};
 
   ${Actions} {
     opacity: 0;

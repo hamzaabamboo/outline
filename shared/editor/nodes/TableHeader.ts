@@ -1,19 +1,15 @@
 import type Token from "markdown-it/lib/token.mjs";
-import type { Node as ProsemirrorNode, NodeSpec } from "prosemirror-model";
+import type { NodeSpec } from "prosemirror-model";
 import type { EditorState } from "prosemirror-state";
 import { Plugin, PluginKey } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 import { DecorationSet, Decoration } from "prosemirror-view";
-import {
-  isInTable,
-  moveTableColumn,
-  selectedRect,
-  TableMap,
-} from "prosemirror-tables";
-import { addColumnBefore, selectColumn } from "../commands/table";
+import { isInTable, selectedRect, TableMap } from "prosemirror-tables";
+import { addColumnBefore, moveColumn, selectColumn } from "../commands/table";
 import { isMobile } from "../../utils/browser";
 import { isRemoteTransaction } from "../lib/multiplayer";
 import {
+  cellWidget,
   getCellAttrs,
   getCellSpan,
   getColumnSizes,
@@ -24,10 +20,12 @@ import {
   trackSpanPosition,
   untrackSpanPosition,
 } from "../lib/table";
+import { focusEditor } from "../lib/focusEditor";
 import { isInlineTransaction } from "../queries/isInlineTransaction";
 import {
   getCellsInColumn,
   getCellsInRow,
+  hasTableRole,
   hasTableSelectionChanged,
   isColumnSelected,
   isTableSelected,
@@ -156,7 +154,7 @@ function setupColumnDragTracking(
         currentToIndex < currentCols.length;
 
       if (inBounds) {
-        const moved = moveTableColumn({ from: fromIndex, to: currentToIndex })(
+        const moved = moveColumn({ from: fromIndex, to: currentToIndex })(
           view.state,
           view.dispatch
         );
@@ -185,8 +183,8 @@ function buildColumnDragIndicator(
     ? EditorStyleHelper.tableDragIndicatorRight
     : EditorStyleHelper.tableDragIndicatorLeft;
 
-  return Decoration.widget(
-    pos + 1,
+  return cellWidget(
+    pos,
     () => {
       const indicator = document.createElement("div");
       indicator.className = className;
@@ -219,8 +217,6 @@ function createColumnDragDecorations(state: EditorState): DecorationSet {
 
   return DecorationSet.create(state.doc, decorations);
 }
-
-const isTableNode = (node: ProsemirrorNode) => !!node.type.spec.tableRole;
 
 export default class TableHeader extends Node {
   get name() {
@@ -276,8 +272,8 @@ export default class TableHeader extends Node {
         first: index === 0,
       });
 
-      return Decoration.widget(
-        pos + 1,
+      return cellWidget(
+        pos,
         (view, getPos) => {
           const plus = document.createElement("a");
           plus.role = "button";
@@ -349,8 +345,8 @@ export default class TableHeader extends Node {
           });
 
           decorations.push(
-            Decoration.widget(
-              pos + 1,
+            cellWidget(
+              pos,
               (view, getPos) => {
                 const grip = document.createElement("a");
                 grip.role = "button";
@@ -456,7 +452,7 @@ export default class TableHeader extends Node {
             // reflect the shape of the change, so they always rebuild.
             if (
               !isRemoteTransaction(tr, newState) &&
-              isInlineTransaction(tr, isTableNode)
+              isInlineTransaction(tr, hasTableRole)
             ) {
               return pluginState.map(tr.mapping, tr.doc);
             }
@@ -492,7 +488,7 @@ export default class TableHeader extends Node {
               (pluginState === DecorationSet.empty && isInTable(newState)) ||
               (tr.docChanged &&
                 (isRemoteTransaction(tr, newState) ||
-                  !isInlineTransaction(tr, isTableNode)))
+                  !isInlineTransaction(tr, hasTableRole)))
             ) {
               return createColumnDecorations(newState);
             }
@@ -519,7 +515,7 @@ export default class TableHeader extends Node {
                 const index = Number(
                   targetAddColumn.getAttribute("data-index")
                 );
-                addColumnBefore({ index })(view.state, view.dispatch);
+                addColumnBefore({ index })(view.state, view.dispatch, view);
                 return true;
               }
 
@@ -537,6 +533,7 @@ export default class TableHeader extends Node {
                   view.state,
                   view.dispatch
                 );
+                focusEditor(view);
 
                 // Setup drag tracking for potential drag operation
                 setupColumnDragTracking(view, targetGripColumn, colIndex);

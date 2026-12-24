@@ -35,6 +35,7 @@ allow(User, "createTeam", Team, (actor, team) =>
   and(
     //
     isCloudHosted(),
+    isTeamModel(actor, team),
     !actor.isGuest,
     !actor.isViewer,
     or(actor.isAdmin, !!team?.memberTeamCreate)
@@ -57,6 +58,26 @@ allow(User, "audit", Team, (actor, team) =>
     isTeamAdmin(actor, team),
     teamHasEntitlement(team, PlanFeature.AuditLog)
   )
+);
+
+allow(User, "externalGroupSync", Team, (actor, team) =>
+  and(
+    //
+    isTeamAdmin(actor, team),
+    teamHasEntitlement(team, PlanFeature.GroupSync)
+  )
+);
+
+allow(
+  User,
+  ["setDefaultShareExpiry", "setSessionLength"],
+  Team,
+  (actor, team) =>
+    and(
+      //
+      isTeamAdmin(actor, team),
+      teamHasEntitlement(team, PlanFeature.AdvancedSecurity)
+    )
 );
 
 allow(User, ["createTemplate", "updateTemplate"], Team, (actor, team) =>

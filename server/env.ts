@@ -1,5 +1,4 @@
 /* oxlint-disable no-console */
-// oxlint-disable-next-line import/order
 import environment from "./utils/environment";
 import os from "node:os";
 import wellKnownServices from "nodemailer/lib/well-known/services.json";
@@ -168,10 +167,12 @@ export class Environment {
   );
 
   /**
-   * Database connection pool configuration.
+   * Database connection pool configuration. At least two connections are
+   * needed, as some operations query outside of a transaction they hold open.
    */
   @IsNumber()
   @IsOptional()
+  @Min(2)
   public DATABASE_CONNECTION_POOL_MAX = this.toOptionalNumber(
     environment.DATABASE_CONNECTION_POOL_MAX
   );
@@ -219,6 +220,29 @@ export class Environment {
   @Min(100)
   public REDIS_HEALTHCHECK_TIMEOUT = parseInt(
     environment.REDIS_HEALTHCHECK_TIMEOUT || "5000",
+    10
+  );
+
+  /**
+   * The time in milliseconds that a redis connection can stay unavailable
+   * before the process exits, so that the process manager can restart it.
+   */
+  @IsNumber()
+  @Min(1000)
+  public REDIS_UNAVAILABLE_TIMEOUT = parseInt(
+    environment.REDIS_UNAVAILABLE_TIMEOUT || "300000",
+    10
+  );
+
+  /**
+   * The timeout in milliseconds for a command on the redis connection used for
+   * ephemeral data such as caches, locks and rate limits, after which the
+   * command fails.
+   */
+  @IsNumber()
+  @Min(100)
+  public REDIS_EPHEMERAL_COMMAND_TIMEOUT = parseInt(
+    environment.REDIS_EPHEMERAL_COMMAND_TIMEOUT || "500",
     10
   );
 
@@ -384,6 +408,18 @@ export class Environment {
   );
 
   /**
+   * The number of trusted proxies in front of the app. The client IP is read
+   * this many entries from the end of the proxy IP header, as earlier entries
+   * can be supplied by the client. Defaults to reading the first entry.
+   */
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  public PROXY_MAX_IPS_COUNT = this.toOptionalNumber(
+    environment.PROXY_MAX_IPS_COUNT
+  );
+
+  /**
    * Should the installation send anonymized statistics to the maintainers.
    * Defaults to true.
    */
@@ -505,7 +541,7 @@ export class Environment {
   public RELEASE = this.toOptionalString(environment.RELEASE);
 
   /**
-   * A Google Analytics tracking ID, supports v3 or v4 properties.
+   * A Google Analytics 4 measurement ID.
    */
   @Public
   @IsOptional()
@@ -825,6 +861,16 @@ export class Environment {
   );
 
   /**
+   * Whether to disable OAuth Client ID Metadata Documents (CIMD). When set to
+   * true, clients must use Dynamic Client Registration instead. Use this when
+   * the server cannot fetch metadata documents from client hosts.
+   */
+  @IsBoolean()
+  public OAUTH_DISABLE_CIMD = this.toBoolean(
+    environment.OAUTH_DISABLE_CIMD ?? "false"
+  );
+
+  /**
    * Enable unsafe-inline in script-src CSP directive
    */
   @IsBoolean()
@@ -934,6 +980,13 @@ export class Environment {
    */
   public get isTest() {
     return this.ENVIRONMENT === "test";
+  }
+
+  /**
+   * Returns the port that the Vite development server listens on.
+   */
+  public get vitePort() {
+    return this.PORT + 1;
   }
 
   protected toOptionalString(value: string | undefined) {

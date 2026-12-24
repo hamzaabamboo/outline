@@ -1,7 +1,7 @@
 import type { PluginSimple } from "markdown-it";
 import type { InputRule } from "prosemirror-inputrules";
-import type { Mark, NodeType, MarkType, Schema } from "prosemirror-model";
-import type { Command, Plugin, Selection } from "prosemirror-state";
+import type { NodeType, MarkType, Schema } from "prosemirror-model";
+import type { Command, Plugin } from "prosemirror-state";
 import type { Editor } from "../../../app/editor";
 import type { SelectionToolbarMenuDescriptor } from "../types";
 
@@ -13,10 +13,6 @@ export type WidgetProps = {
   rtl: boolean;
   /** Whether the editor is read-only */
   readOnly: boolean | undefined;
-  /** The current editor selection */
-  selection?: Selection;
-  /** The marks that will be applied to text typed at the cursor */
-  storedMarks?: readonly Mark[] | null;
   /** Whether the editor currently holds focus */
   isEditorFocused: boolean;
 };
@@ -44,10 +40,25 @@ export default class Extension<TOptions extends object = object> {
     return "";
   }
 
+  /**
+   * Prosemirror plugins for this extension. Plugins that repair the document
+   * must use `RepairPlugin`. Other plugins that change the document in
+   * `appendTransaction` must only respond to changes that pass
+   * `isLocalDocChange`, otherwise each client is attributed as an editor.
+   *
+   * @returns the plugins.
+   */
   get plugins(): Plugin[] {
     return [];
   }
 
+  /**
+   * Markdown-it rules for this extension. Token transforms must stay linear:
+   * build an output array or use a stack pass, not repeated `splice` calls or
+   * a scan of all tokens per item.
+   *
+   * @returns the rule plugins.
+   */
   get rulePlugins(): PluginSimple[] {
     return [];
   }

@@ -20,7 +20,7 @@ const useTemplatesAction = () => {
   // Templates are only needed once the command bar is opened.
   useEffect(() => {
     if (showing) {
-      void templates.fetchAllIfNeeded();
+      void templates.fetchAll.ifNeeded();
     }
   }, [showing, templates]);
 
@@ -28,7 +28,7 @@ const useTemplatesAction = () => {
     () =>
       templates.alphabetical.map((template) =>
         createInternalLinkAction({
-          name: template.titleWithDefault,
+          name: template.displayTitle,
           analyticsName: "New document",
           section: template.isWorkspaceTemplate
             ? TeamSection

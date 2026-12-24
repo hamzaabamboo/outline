@@ -1,4 +1,3 @@
-/// <reference types="google.analytics" />
 import type RootStore from "~/stores/RootStore";
 
 declare global {
@@ -71,6 +70,12 @@ declare global {
        * a reachable Outline installation before switching to it.
        */
       loadAuthConfig: (host: string) => Promise<{ providers: unknown[] }>;
+
+      /**
+       * Returns true when passkeys can be created and used inside the app, rather
+       * than in the system browser. Not present in older desktop apps.
+       */
+      isPasskeySupported?: () => Promise<boolean>;
 
       /**
        * Clears the desktop configuration, removing any custom hosts. Intended

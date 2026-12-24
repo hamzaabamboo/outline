@@ -1,23 +1,30 @@
+import { Readable } from "node:stream";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { faker } from "@faker-js/faker";
 import { addMinutes, subDays } from "date-fns";
 import FormData from "form-data";
+import { yDocToProsemirrorJSON } from "y-prosemirror";
+import * as Y from "yjs";
 import {
   CollectionPermission,
+  CommentingAccess,
   DocumentPermission,
   ExportContentType,
   FileOperationFormat,
   HeadingPrefixStyle,
   StatusFilter,
+  TeamPreference,
   UserRole,
 } from "@shared/types";
 import { TextHelper } from "@shared/utils/TextHelper";
 import { DeprecationValidation, DocumentValidation } from "@shared/validations";
+import { APIUpdateExtension } from "@server/collaboration/APIUpdateExtension";
 import { createContext } from "@server/context";
 import { parser } from "@server/editor";
 import type { Group, User } from "@server/models";
 import {
+  Collection,
   Document,
   View,
   Revision,
@@ -27,10 +34,15 @@ import {
   FileOperation,
   GroupMembership,
   Relationship,
+  Share,
 } from "@server/models";
 import { RelationshipType } from "@server/models/Relationship";
 import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
+import HTMLHelper from "@server/models/helpers/HTMLHelper";
+import { ProsemirrorHelper } from "@server/models/helpers/ProsemirrorHelper";
 import DocumentImportTask from "@server/queues/tasks/DocumentImportTask";
+import EmptyTrashTask from "@server/queues/tasks/EmptyTrashTask";
+import { sequelize } from "@server/storage/database";
 import FileStorage from "@server/storage/files";
 import {
   buildShare,
@@ -42,14 +54,16 @@ import {
   buildTeam,
   buildGroup,
   buildAdmin,
+  buildPersonalCollection,
   buildTemplate,
   buildAttachment,
   buildSubdomain,
+  buildGuestUser,
 } from "@server/test/factories";
 import {
   getTestServer,
   readZipResponse,
-  withAPIContext,
+  withContext,
 } from "@server/test/support";
 
 const server = getTestServer();
@@ -206,7 +220,7 @@ describe("#documents.info", () => {
       userId: user.id,
       teamId: user.teamId,
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.info", user, {
       body: {
         id: document.id,
@@ -224,6 +238,7 @@ describe("#documents.info", () => {
       teamId: user.teamId,
     });
     const document = await buildDocument({
+      teamId: user.teamId,
       collectionId: collection.id,
     });
     const res = await server.post("/api/documents.info", user, {
@@ -487,7 +502,7 @@ describe("#documents.info", () => {
       teamId: document.teamId,
       userId: user.id,
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.info", {
       body: {
         shareId: share.id,
@@ -590,7 +605,7 @@ describe("#documents.info", () => {
     expect(res.status).toEqual(401);
   });
 
-  it("should require authorization with incorrect token", async () => {
+  it("should return 404 for a document in another team", async () => {
     const document = await buildDocument();
     const user = await buildUser();
     const res = await server.post("/api/documents.info", user, {
@@ -598,7 +613,7 @@ describe("#documents.info", () => {
         id: document.id,
       },
     });
-    expect(res.status).toEqual(403);
+    expect(res.status).toEqual(404);
   });
 
   it("should require a valid shareId", async () => {
@@ -686,7 +701,7 @@ describe("#documents.export", () => {
       userId: user.id,
       teamId: user.teamId,
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.export", user, {
       body: {
         id: document.id,
@@ -704,6 +719,7 @@ describe("#documents.export", () => {
       teamId: user.teamId,
     });
     const document = await buildDocument({
+      teamId: user.teamId,
       collectionId: collection.id,
     });
     const res = await server.post("/api/documents.export", user, {
@@ -742,8 +758,8 @@ describe("#documents.export", () => {
       teamId: user.teamId,
       text: `![image](${attachment.redirectUrl})`,
     });
-    vi.spyOn(FileStorage, "getFileBuffer").mockResolvedValue(
-      Buffer.from("image-data")
+    vi.spyOn(FileStorage, "getFileStream").mockImplementation(async () =>
+      Readable.from([Buffer.from("image-data")])
     );
 
     const res = await server.post("/api/documents.export", user, {
@@ -769,6 +785,111 @@ describe("#documents.export", () => {
     expect(entries["export-test.md"]).not.toContain(attachment.redirectUrl);
   });
 
+  it("should inline small images and stream other attachments for HTML", async () => {
+    const user = await buildUser();
+    const small = await buildAttachment({
+      teamId: user.teamId,
+      userId: user.id,
+      contentType: "image/png",
+      size: 10,
+    });
+    const large = await buildAttachment({
+      teamId: user.teamId,
+      userId: user.id,
+      contentType: "image/png",
+      size: HTMLHelper.maxInlineImageSize + 1,
+    });
+    const document = await buildDocument({
+      title: "Export Test",
+      userId: user.id,
+      teamId: user.teamId,
+      text: `![small](${small.redirectUrl})\n\n![large](${large.redirectUrl})`,
+    });
+    const getFileBuffer = vi
+      .spyOn(FileStorage, "getFileBuffer")
+      .mockResolvedValue(Buffer.from("small-data"));
+    vi.spyOn(FileStorage, "getFileStream").mockImplementation(async () =>
+      Readable.from([Buffer.from("large-data")])
+    );
+
+    const res = await server.post("/api/documents.export", user, {
+      body: {
+        id: document.id,
+      },
+      headers: {
+        accept: "text/html",
+      },
+    });
+
+    expect(res.status).toEqual(200);
+    expect(res.headers.get("content-type")).toEqual("application/zip");
+
+    const location = `attachments/${large.id}.png`;
+    const entries = await readZipResponse(res);
+    expect(Object.keys(entries).sort()).toEqual([location, "export-test.html"]);
+    expect(entries[location]).toEqual("large-data");
+    expect(entries["export-test.html"]).toContain(
+      Buffer.from("small-data").toString("base64")
+    );
+    expect(entries["export-test.html"]).not.toContain(small.redirectUrl);
+
+    // Only the image that is inlined is read into memory.
+    expect(getFileBuffer).toHaveBeenCalledTimes(1);
+    expect(getFileBuffer).toHaveBeenCalledWith(small.key);
+  });
+
+  it("should stop inlining images at the total size limit for HTML", async () => {
+    const user = await buildUser();
+    const count =
+      Math.floor(
+        HTMLHelper.maxTotalInlineImageSize / HTMLHelper.maxInlineImageSize
+      ) + 1;
+    const images = [];
+    for (let i = 0; i < count; i++) {
+      images.push(
+        await buildAttachment({
+          teamId: user.teamId,
+          userId: user.id,
+          contentType: "image/png",
+          size: HTMLHelper.maxInlineImageSize,
+        })
+      );
+    }
+    const document = await buildDocument({
+      title: "Export Test",
+      userId: user.id,
+      teamId: user.teamId,
+      text: images
+        .map((image) => `![image](${image.redirectUrl})`)
+        .join("\n\n"),
+    });
+    const getFileBuffer = vi
+      .spyOn(FileStorage, "getFileBuffer")
+      .mockResolvedValue(Buffer.alloc(HTMLHelper.maxInlineImageSize));
+    vi.spyOn(FileStorage, "getFileStream").mockImplementation(async () =>
+      Readable.from([Buffer.from("image-data")])
+    );
+
+    const res = await server.post("/api/documents.export", user, {
+      body: {
+        id: document.id,
+      },
+      headers: {
+        accept: "text/html",
+      },
+    });
+
+    expect(res.status).toEqual(200);
+
+    // The last image does not fit in the limit, so it is streamed into the zip.
+    const entries = await readZipResponse(res);
+    const external = Object.keys(entries).filter((name) =>
+      name.startsWith("attachments/")
+    );
+    expect(external).toHaveLength(1);
+    expect(getFileBuffer).toHaveBeenCalledTimes(count - 1);
+  });
+
   it("should stream a textpack when TextBundle is requested", async () => {
     const user = await buildUser();
     const attachment = await buildAttachment(
@@ -781,8 +902,8 @@ describe("#documents.export", () => {
       teamId: user.teamId,
       text: `![image](${attachment.redirectUrl})`,
     });
-    vi.spyOn(FileStorage, "getFileBuffer").mockResolvedValue(
-      Buffer.from("image-data")
+    vi.spyOn(FileStorage, "getFileStream").mockImplementation(async () =>
+      Readable.from([Buffer.from("image-data")])
     );
 
     const res = await server.post("/api/documents.export", user, {
@@ -851,7 +972,7 @@ describe("#documents.export", () => {
     expect(res.status).toEqual(401);
   });
 
-  it("should require authorization with incorrect token", async () => {
+  it("should return 404 for a document in another team", async () => {
     const document = await buildDocument();
     const user = await buildUser();
     const res = await server.post("/api/documents.export", user, {
@@ -859,6 +980,79 @@ describe("#documents.export", () => {
         id: document.id,
       },
     });
+    expect(res.status).toEqual(404);
+  });
+  it("should return a Word document with accept=docx", async () => {
+    const user = await buildUser();
+    const attachment = await buildAttachment({
+      teamId: user.teamId,
+      userId: user.id,
+      contentType: "image/png",
+    });
+    const document = await buildDocument({
+      title: "Word Export",
+      userId: user.id,
+      teamId: user.teamId,
+      text: `Hello **world**\n\n![diagram](${attachment.redirectUrl})`,
+    });
+    vi.spyOn(FileStorage, "getFileStream").mockImplementation(async () =>
+      Readable.from([
+        Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+          "base64"
+        ),
+      ])
+    );
+
+    const res = await server.post("/api/documents.export", user, {
+      body: { id: document.id },
+      headers: { accept: ExportContentType.Docx },
+    });
+
+    expect(res.status).toEqual(200);
+    expect(res.headers.get("content-type")).toEqual(ExportContentType.Docx);
+    expect(res.headers.get("content-disposition")).toContain(
+      `filename="word-export.docx"`
+    );
+
+    const entries = await readZipResponse(res);
+    expect(entries["word/document.xml"]).toContain("Word Export");
+    expect(entries["word/document.xml"]).toContain("world");
+    expect(entries["word/document.xml"]).toContain("<w:drawing>");
+  });
+
+  it("should not export a Word document with child documents", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+
+    const res = await server.post("/api/documents.export", user, {
+      body: { id: document.id, includeChildDocuments: true },
+      headers: { accept: ExportContentType.Docx },
+    });
+
+    expect(res.status).toEqual(400);
+  });
+
+  it("should not export a Word document without download permission", async () => {
+    const team = await buildTeam();
+    team.setPreference(TeamPreference.ViewersCanExport, false);
+    await team.save();
+
+    const viewer = await buildViewer({ teamId: team.id });
+    const author = await buildUser({ teamId: team.id });
+    const document = await buildDocument({
+      teamId: team.id,
+      userId: author.id,
+    });
+
+    const res = await server.post("/api/documents.export", viewer, {
+      body: { id: document.id },
+      headers: { accept: ExportContentType.Docx },
+    });
+
     expect(res.status).toEqual(403);
   });
 });
@@ -1018,6 +1212,41 @@ describe("#documents.list", () => {
     expect(body.data.length).toEqual(0);
   });
 
+  it("should return each document once when paginating over tied sort values", async () => {
+    const user = await buildUser();
+    const collection = await buildCollection({
+      teamId: user.teamId,
+    });
+    const docs = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        buildDocument({
+          title: "a",
+          userId: user.id,
+          teamId: user.teamId,
+          collectionId: collection.id,
+        })
+      )
+    );
+
+    const ids: string[] = [];
+    for (let offset = 0; offset < docs.length; offset++) {
+      const res = await server.post("/api/documents.list", user, {
+        body: {
+          collectionId: collection.id,
+          sort: "title",
+          direction: "ASC",
+          limit: 1,
+          offset,
+        },
+      });
+      const body = await res.json();
+      expect(res.status).toEqual(200);
+      ids.push(...body.data.map((doc: { id: string }) => doc.id));
+    }
+
+    expect(ids.sort()).toEqual(docs.map((doc) => doc.id).sort());
+  });
+
   it("should return only archived documents in a collection", async () => {
     const user = await buildUser();
     const collection = await buildCollection({
@@ -1040,7 +1269,7 @@ describe("#documents.list", () => {
         collectionId: collection.id,
       }),
     ]);
-    await withAPIContext(user, (ctx) => docs[0].archiveWithCtx(ctx));
+    await withContext(user, (ctx) => docs[0].archiveWithCtx(ctx));
     const res = await server.post("/api/documents.list", user, {
       body: {
         statusFilter: [StatusFilter.Archived],
@@ -1081,8 +1310,8 @@ describe("#documents.list", () => {
       }),
     ]);
     await Promise.all([
-      withAPIContext(user, (ctx) => docs[0].archiveWithCtx(ctx)),
-      withAPIContext(user, (ctx) => docs[1].archiveWithCtx(ctx)),
+      withContext(user, (ctx) => docs[0].archiveWithCtx(ctx)),
+      withContext(user, (ctx) => docs[1].archiveWithCtx(ctx)),
     ]);
     const res = await server.post("/api/documents.list", user, {
       body: {
@@ -1245,6 +1474,49 @@ describe("#documents.list", () => {
     expect(body3.data[4].id).toEqual(expectedOrder[24].id);
   });
 
+  it("should return total and page from the end with collection index sort", async () => {
+    const user = await buildUser();
+    const collection = await buildCollection({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    for (let i = 0; i < 25; i++) {
+      await buildDocument({
+        userId: user.id,
+        collectionId: collection.id,
+        teamId: user.teamId,
+      });
+    }
+    await collection.reload();
+    const structureIds = (collection.documentStructure ?? []).map(
+      (node) => node.id
+    );
+    const body = { collectionId: collection.id, sort: "index", limit: 10 };
+
+    const res = await server.post("/api/documents.list", user, {
+      body: { ...body, direction: "ASC" },
+    });
+    const json = await res.json();
+    expect(res.status).toEqual(200);
+    expect(json.pagination.total).toEqual(25);
+
+    const clientRes = await server.post("/api/documents.list", user, {
+      body: { ...body, direction: "ASC" },
+      headers: { "x-client-version": "1" },
+    });
+    const clientJson = await clientRes.json();
+    expect(clientJson.data).toHaveLength(10);
+    expect(clientJson.pagination.total).toEqual(11);
+
+    const descRes = await server.post("/api/documents.list", user, {
+      body: { ...body, direction: "DESC" },
+    });
+    const descJson = await descRes.json();
+    expect(descJson.data.map((doc: { id: string }) => doc.id)).toEqual(
+      structureIds.slice(15).reverse()
+    );
+  });
+
   it("should allow filtering by collection", async () => {
     const user = await buildUser();
     const document = await buildDocument({
@@ -1325,6 +1597,51 @@ describe("#documents.list", () => {
     expect(body.data[0].id).toEqual(anotherDoc.id);
   });
 
+  it("should filter backlinks by collectionId", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const collection = await buildCollection({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const otherCollection = await buildCollection({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const inCollection = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      collectionId: collection.id,
+    });
+    const inOtherCollection = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      collectionId: otherCollection.id,
+    });
+    await Relationship.bulkCreate(
+      [inCollection, inOtherCollection].map((source) => ({
+        reverseDocumentId: source.id,
+        type: RelationshipType.Backlink,
+        documentId: document.id,
+        userId: user.id,
+      }))
+    );
+    const res = await server.post("/api/documents.list", user, {
+      body: {
+        backlinkDocumentId: document.id,
+        collectionId: collection.id,
+      },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.map((doc: { id: string }) => doc.id)).toEqual([
+      inCollection.id,
+    ]);
+  });
+
   describe("filter DSL", () => {
     it("should match a simple contains leaf case-insensitively", async () => {
       const user = await buildUser();
@@ -1379,6 +1696,42 @@ describe("#documents.list", () => {
       const body = await res.json();
       expect(res.status).toEqual(200);
       expect(body.data).toHaveLength(2);
+    });
+
+    it("should match documents created by a user, excluding collaborations", async () => {
+      const user = await buildUser();
+      const otherUser = await buildUser({ teamId: user.teamId });
+      const created = await buildDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+      const collaborated = await buildDocument({
+        userId: otherUser.id,
+        teamId: user.teamId,
+      });
+      collaborated.lastModifiedById = user.id;
+      await collaborated.save();
+      expect(collaborated.collaboratorIds).toContain(user.id);
+
+      const res = await server.post("/api/documents.list", user, {
+        body: {
+          filters: [{ field: "createdById", operator: "eq", value: user.id }],
+        },
+      });
+      const body = await res.json();
+      expect(res.status).toEqual(200);
+      const ids = body.data.map((d: { id: string }) => d.id);
+      expect(ids).toEqual([created.id]);
+    });
+
+    it("should reject unsupported operators for createdById", async () => {
+      const user = await buildUser();
+      const res = await server.post("/api/documents.list", user, {
+        body: {
+          filters: [{ field: "createdById", operator: "isNotNull" }],
+        },
+      });
+      expect(res.status).toEqual(400);
     });
 
     it("should reject an unknown field", async () => {
@@ -2137,17 +2490,18 @@ describe("#documents.list", () => {
         userId: otherUser.id,
         collectionId: privateCollection.id,
       });
-      const child = await buildDocument({
-        teamId: viewer.teamId,
-        userId: otherUser.id,
-        collectionId: privateCollection.id,
-        parentDocumentId: parent.id,
-      });
       await UserMembership.create({
         createdById: otherUser.id,
         documentId: parent.id,
         userId: viewer.id,
         permission: DocumentPermission.Read,
+      });
+      // Made after the membership, so the viewer has no membership on it.
+      const child = await buildDocument({
+        teamId: viewer.teamId,
+        userId: otherUser.id,
+        collectionId: privateCollection.id,
+        parentDocumentId: parent.id,
       });
       const ownCollection = await buildCollection({
         teamId: viewer.teamId,
@@ -2551,6 +2905,19 @@ describe("#documents.list", () => {
       expect(res.status).toEqual(400);
     });
 
+    it("must reject a query over the maximum length", async () => {
+      const user = await buildUser();
+      for (const endpoint of [
+        "/api/documents.search",
+        "/api/documents.search_titles",
+      ]) {
+        const res = await server.post(endpoint, user, {
+          body: { query: "a".repeat(1001) },
+        });
+        expect(res.status).toEqual(400);
+      }
+    });
+
     it("must reject a filter expression over the node limit", async () => {
       const user = await buildUser();
       const leaf = { field: "title", operator: "eq", value: "x" };
@@ -2746,6 +3113,32 @@ describe("#documents.drafts", () => {
     const body = await res.json();
     expect(res.status).toEqual(200);
     expect(body.data.length).toEqual(drafts.length);
+  });
+
+  it("should only return drafts in the given collection", async () => {
+    const user = await buildUser();
+    const collection = await buildCollection({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const document = await buildDraftDocument({
+      userId: user.id,
+      collectionId: collection.id,
+      teamId: user.teamId,
+    });
+    await buildDraftDocument({
+      userId: user.id,
+      collectionId: null,
+      teamId: user.teamId,
+    });
+
+    const res = await server.post("/api/documents.drafts", user, {
+      body: { collectionId: collection.id },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(1);
+    expect(body.data[0].id).toEqual(document.id);
   });
 
   it("should not return drafts in private collections not a member of", async () => {
@@ -3479,7 +3872,7 @@ describe("#documents.search", () => {
       text: "search term",
       teamId: user.teamId,
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.search", user, {
       body: {
         query: "search term",
@@ -3498,7 +3891,7 @@ describe("#documents.search", () => {
       text: "search term",
       teamId: user.teamId,
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.search", user, {
       body: {
         query: "search term",
@@ -4612,10 +5005,8 @@ describe("#documents.archived", () => {
       ]);
 
     await Promise.all([
-      withAPIContext(user, (ctx) =>
-        documentInFirstCollection.archiveWithCtx(ctx)
-      ),
-      withAPIContext(user, (ctx) =>
+      withContext(user, (ctx) => documentInFirstCollection.archiveWithCtx(ctx)),
+      withContext(user, (ctx) =>
         documentInSecondCollection.archiveWithCtx(ctx)
       ),
     ]);
@@ -4654,10 +5045,8 @@ describe("#documents.archived", () => {
       ]);
 
     await Promise.all([
-      withAPIContext(user, (ctx) =>
-        documentInFirstCollection.archiveWithCtx(ctx)
-      ),
-      withAPIContext(user, (ctx) =>
+      withContext(user, (ctx) => documentInFirstCollection.archiveWithCtx(ctx)),
+      withContext(user, (ctx) =>
         documentInSecondCollection.archiveWithCtx(ctx)
       ),
     ]);
@@ -4674,7 +5063,7 @@ describe("#documents.archived", () => {
       userId: user.id,
       teamId: user.teamId,
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.archived", user);
     const body = await res.json();
     expect(res.status).toEqual(200);
@@ -4687,7 +5076,7 @@ describe("#documents.archived", () => {
       userId: user.id,
       teamId: user.teamId,
     });
-    await withAPIContext(user, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(user, (ctx) => document.destroyWithCtx(ctx));
     const res = await server.post("/api/documents.archived", user);
     const body = await res.json();
     expect(res.status).toEqual(200);
@@ -4703,7 +5092,7 @@ describe("#documents.archived", () => {
       teamId: user.teamId,
       collectionId: collection.id,
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.archived", user);
     const body = await res.json();
     expect(res.status).toEqual(200);
@@ -4729,7 +5118,7 @@ describe("#documents.deleted", () => {
       userId: user.id,
       teamId: user.teamId,
     });
-    await withAPIContext(user, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(user, (ctx) => document.destroyWithCtx(ctx));
     const res = await server.post("/api/documents.deleted", user);
     const body = await res.json();
     expect(res.status).toEqual(200);
@@ -4757,9 +5146,9 @@ describe("#documents.deleted", () => {
       collectionId: null,
     });
     await Promise.all([
-      withAPIContext(user, (ctx) => document.destroyWithCtx(ctx)),
-      withAPIContext(user, (ctx) => draftDocument.destroyWithCtx(ctx)),
-      withAPIContext(user2, (ctx) => otherUserDraft.destroyWithCtx(ctx)),
+      withContext(user, (ctx) => document.destroyWithCtx(ctx)),
+      withContext(user, (ctx) => draftDocument.destroyWithCtx(ctx)),
+      withContext(user2, (ctx) => otherUserDraft.destroyWithCtx(ctx)),
     ]);
     const res = await server.post("/api/documents.deleted", user);
     const body = await res.json();
@@ -4776,7 +5165,7 @@ describe("#documents.deleted", () => {
       userId: admin.id,
       teamId: admin.teamId,
     });
-    await withAPIContext(admin, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(admin, (ctx) => document.destroyWithCtx(ctx));
     const res = await server.post("/api/documents.deleted", admin);
     const body = await res.json();
     expect(res.status).toEqual(200);
@@ -4795,7 +5184,7 @@ describe("#documents.deleted", () => {
       teamId: user.teamId,
       collectionId: collection.id,
     });
-    await withAPIContext(user, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(user, (ctx) => document.destroyWithCtx(ctx));
     const res = await server.post("/api/documents.deleted", user);
     const body = await res.json();
     expect(res.status).toEqual(200);
@@ -4816,8 +5205,8 @@ describe("#documents.deleted", () => {
       teamId: user.teamId,
       collectionId: collection.id,
     });
-    await withAPIContext(user, (ctx) => document.destroyWithCtx(ctx));
-    await withAPIContext(other, (ctx) => otherDocument.destroyWithCtx(ctx));
+    await withContext(user, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(other, (ctx) => otherDocument.destroyWithCtx(ctx));
 
     const res = await server.post("/api/documents.deleted", user, {
       body: {
@@ -4856,7 +5245,7 @@ describe("#documents.deleted", () => {
       collectionId: collection.id,
       parentDocumentId: document.id,
     });
-    await withAPIContext(user, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(user, (ctx) => document.destroyWithCtx(ctx));
 
     await childDocument.reload({ paranoid: false });
     expect(childDocument.deletedById).toEqual(user.id);
@@ -4881,7 +5270,7 @@ describe("#documents.deleted", () => {
       teamId: user.teamId,
       collectionId: collection.id,
     });
-    await withAPIContext(user, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(user, (ctx) => document.destroyWithCtx(ctx));
 
     const res = await server.post("/api/documents.info", user, {
       body: { id: document.id },
@@ -4925,7 +5314,7 @@ describe("#documents.deleted", () => {
       teamId: user.teamId,
       collectionId: collection.id,
     });
-    await withAPIContext(user, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(user, (ctx) => document.destroyWithCtx(ctx));
     await Document.update(
       { deletedAt: subDays(new Date(), 10) },
       {
@@ -4955,6 +5344,91 @@ describe("#documents.deleted", () => {
     expect(monthBody.data.length).toEqual(1);
   });
 
+  it("should not return deleted drafts created by other collection members", async () => {
+    const user = await buildUser();
+    const other = await buildUser({ teamId: user.teamId });
+    const collection = await buildCollection({ teamId: user.teamId });
+    const ownDraft = await buildDraftDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      collectionId: collection.id,
+    });
+    const otherDraft = await buildDraftDocument({
+      userId: other.id,
+      teamId: user.teamId,
+      collectionId: collection.id,
+    });
+    const otherDocument = await buildDocument({
+      userId: other.id,
+      teamId: user.teamId,
+      collectionId: collection.id,
+    });
+    await withContext(user, (ctx) => ownDraft.destroyWithCtx(ctx));
+    await withContext(other, (ctx) => otherDraft.destroyWithCtx(ctx));
+    await withContext(other, (ctx) => otherDocument.destroyWithCtx(ctx));
+
+    const res = await server.post("/api/documents.deleted", user);
+    const body = await res.json();
+    const ids = body.data.map((d: { id: string }) => d.id);
+    expect(res.status).toEqual(200);
+    expect(ids).toHaveLength(2);
+    expect(ids).toContain(ownDraft.id);
+    expect(ids).toContain(otherDocument.id);
+    expect(ids).not.toContain(otherDraft.id);
+  });
+
+  it("should return deleted drafts the user has a direct membership on", async () => {
+    const user = await buildUser();
+    const other = await buildUser({ teamId: user.teamId });
+    const collection = await buildCollection({ teamId: user.teamId });
+    const sharedDraft = await buildDraftDocument({
+      userId: other.id,
+      teamId: user.teamId,
+      collectionId: collection.id,
+    });
+    await UserMembership.create({
+      createdById: other.id,
+      documentId: sharedDraft.id,
+      userId: user.id,
+      permission: DocumentPermission.ReadWrite,
+    });
+    await withContext(other, (ctx) => sharedDraft.destroyWithCtx(ctx));
+
+    const res = await server.post("/api/documents.deleted", user);
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(1);
+    expect(body.data[0].id).toEqual(sharedDraft.id);
+  });
+
+  it("should return deleted drafts shared with a group of the user", async () => {
+    const user = await buildUser();
+    const other = await buildUser({ teamId: user.teamId });
+    const group = await buildGroup({ teamId: user.teamId });
+    await group.$add("user", user, {
+      through: { createdById: other.id },
+    });
+    const collection = await buildCollection({ teamId: user.teamId });
+    const sharedDraft = await buildDraftDocument({
+      userId: other.id,
+      teamId: user.teamId,
+      collectionId: collection.id,
+    });
+    await GroupMembership.create({
+      groupId: group.id,
+      documentId: sharedDraft.id,
+      permission: DocumentPermission.ReadWrite,
+      createdById: other.id,
+    });
+    await withContext(other, (ctx) => sharedDraft.destroyWithCtx(ctx));
+
+    const res = await server.post("/api/documents.deleted", user);
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(1);
+    expect(body.data[0].id).toEqual(sharedDraft.id);
+  });
+
   it("should require member", async () => {
     const viewer = await buildViewer();
     const res = await server.post("/api/documents.deleted", viewer);
@@ -4968,6 +5442,14 @@ describe("#documents.deleted", () => {
 });
 
 describe("#documents.viewed", () => {
+  it("should reject sorting by a document column", async () => {
+    const user = await buildUser();
+    const res = await server.post("/api/documents.viewed", user, {
+      body: { sort: "title" },
+    });
+    expect(res.status).toEqual(400);
+  });
+
   it("should return empty result if no views", async () => {
     const user = await buildUser();
     const res = await server.post("/api/documents.viewed", user);
@@ -4992,6 +5474,48 @@ describe("#documents.viewed", () => {
     expect(body.data.length).toEqual(1);
     expect(body.data[0].id).toEqual(document.id);
     expect(body.policies[0].abilities.update).toBeTruthy();
+  });
+
+  it("should paginate in view order and skip deleted documents", async () => {
+    const user = await buildUser();
+    const documents = await Promise.all(
+      [0, 1, 2, 3].map(() =>
+        buildDocument({
+          userId: user.id,
+          teamId: user.teamId,
+        })
+      )
+    );
+    for (const [index, document] of documents.entries()) {
+      await View.create(
+        {
+          documentId: document.id,
+          userId: user.id,
+          updatedAt: new Date(Date.now() - index * 1000),
+        },
+        { silent: true }
+      );
+    }
+    await documents[1].destroy();
+
+    const res = await server.post("/api/documents.viewed", user, {
+      body: { limit: 2 },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.map((doc: { id: string }) => doc.id)).toEqual([
+      documents[0].id,
+      documents[2].id,
+    ]);
+
+    const nextRes = await server.post("/api/documents.viewed", user, {
+      body: { limit: 2, offset: 2 },
+    });
+    const nextBody = await nextRes.json();
+    expect(nextRes.status).toEqual(200);
+    expect(nextBody.data.map((doc: { id: string }) => doc.id)).toEqual([
+      documents[3].id,
+    ]);
   });
 
   it("should not return recently viewed but deleted documents", async () => {
@@ -5039,6 +5563,193 @@ describe("#documents.viewed", () => {
     expect(body.data.length).toEqual(0);
   });
 
+  it("should not return viewed drafts created by other collection members", async () => {
+    const owner = await buildUser();
+    const user = await buildUser({ teamId: owner.teamId });
+    const document = await buildDocument({
+      userId: owner.id,
+      teamId: owner.teamId,
+    });
+    await View.incrementOrCreate(createContext({ user }), {
+      documentId: document.id,
+      userId: user.id,
+    });
+    await document.update({ publishedAt: null });
+    const res = await server.post("/api/documents.viewed", user);
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(0);
+  });
+
+  it("should return viewed drafts created by the user", async () => {
+    const user = await buildUser();
+    const document = await buildDraftDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    await View.incrementOrCreate(createContext({ user }), {
+      documentId: document.id,
+      userId: user.id,
+    });
+    const res = await server.post("/api/documents.viewed", user);
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(1);
+    expect(body.data[0].id).toEqual(document.id);
+  });
+
+  it("should return viewed documents shared directly with the user", async () => {
+    const owner = await buildUser();
+    const user = await buildUser({ teamId: owner.teamId });
+    const collection = await buildCollection({
+      userId: owner.id,
+      teamId: owner.teamId,
+      permission: null,
+    });
+    const document = await buildDocument({
+      userId: owner.id,
+      collectionId: collection.id,
+      teamId: owner.teamId,
+    });
+    await UserMembership.create({
+      userId: user.id,
+      documentId: document.id,
+      permission: DocumentPermission.Read,
+      createdById: owner.id,
+    });
+    await View.incrementOrCreate(createContext({ user }), {
+      documentId: document.id,
+      userId: user.id,
+    });
+    const res = await server.post("/api/documents.viewed", user);
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(1);
+    expect(body.data[0].id).toEqual(document.id);
+  });
+
+  it("should return viewed documents shared with a group of the user", async () => {
+    const owner = await buildUser();
+    const user = await buildUser({ teamId: owner.teamId });
+    const group = await buildGroup({ teamId: owner.teamId });
+    await group.$add("user", user, {
+      through: { createdById: owner.id },
+    });
+    const collection = await buildCollection({
+      userId: owner.id,
+      teamId: owner.teamId,
+      permission: null,
+    });
+    const document = await buildDocument({
+      userId: owner.id,
+      collectionId: collection.id,
+      teamId: owner.teamId,
+    });
+    await GroupMembership.create({
+      groupId: group.id,
+      documentId: document.id,
+      permission: DocumentPermission.Read,
+      createdById: owner.id,
+    });
+    await View.incrementOrCreate(createContext({ user }), {
+      documentId: document.id,
+      userId: user.id,
+    });
+    const res = await server.post("/api/documents.viewed", user);
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(1);
+    expect(body.data[0].id).toEqual(document.id);
+  });
+
+  it("should return viewed drafts shared with a group of the user", async () => {
+    const owner = await buildUser();
+    const user = await buildUser({ teamId: owner.teamId });
+    const group = await buildGroup({ teamId: owner.teamId });
+    await group.$add("user", user, {
+      through: { createdById: owner.id },
+    });
+    const document = await buildDraftDocument({
+      userId: owner.id,
+      teamId: owner.teamId,
+    });
+    await GroupMembership.create({
+      groupId: group.id,
+      documentId: document.id,
+      permission: DocumentPermission.Read,
+      createdById: owner.id,
+    });
+    await View.incrementOrCreate(createContext({ user }), {
+      documentId: document.id,
+      userId: user.id,
+    });
+    const res = await server.post("/api/documents.viewed", user);
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(1);
+    expect(body.data[0].id).toEqual(document.id);
+  });
+
+  it("should return viewed documents shared with a guest", async () => {
+    const owner = await buildUser();
+    const guest = await buildGuestUser({ teamId: owner.teamId });
+    const document = await buildDocument({
+      userId: owner.id,
+      teamId: owner.teamId,
+    });
+    await UserMembership.create({
+      userId: guest.id,
+      documentId: document.id,
+      permission: DocumentPermission.Read,
+      createdById: owner.id,
+    });
+    await View.incrementOrCreate(createContext({ user: guest }), {
+      documentId: document.id,
+      userId: guest.id,
+    });
+    const res = await server.post("/api/documents.viewed", guest);
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(1);
+    expect(body.data[0].id).toEqual(document.id);
+  });
+
+  it("should return viewed drafts with no collection", async () => {
+    const user = await buildUser();
+    const document = await buildDraftDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      collectionId: null,
+    });
+    await View.incrementOrCreate(createContext({ user }), {
+      documentId: document.id,
+      userId: user.id,
+    });
+    const res = await server.post("/api/documents.viewed", user);
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(1);
+    expect(body.data[0].id).toEqual(document.id);
+  });
+
+  it("should not return drafts with no collection created by another user", async () => {
+    const owner = await buildUser();
+    const user = await buildUser({ teamId: owner.teamId });
+    const document = await buildDraftDocument({
+      userId: owner.id,
+      teamId: owner.teamId,
+      collectionId: null,
+    });
+    await View.incrementOrCreate(createContext({ user }), {
+      documentId: document.id,
+      userId: user.id,
+    });
+    const res = await server.post("/api/documents.viewed", user);
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.length).toEqual(0);
+  });
+
   it("should require authentication", async () => {
     const res = await server.post("/api/documents.viewed");
     const body = await res.json();
@@ -5048,6 +5759,65 @@ describe("#documents.viewed", () => {
 });
 
 describe("#documents.move", () => {
+  it("should create the personal collection for the personal collectionId", async () => {
+    const team = await buildTeam();
+    team.setPreference(TeamPreference.PersonalDocs, true);
+    await team.save();
+    const user = await buildUser({ teamId: team.id });
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: team.id,
+    });
+
+    const res = await server.post("/api/documents.move", user, {
+      body: { id: document.id, collectionId: "personal" },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+
+    const collection = await Collection.findOne({
+      where: { teamId: team.id, ownerId: user.id },
+      rejectOnEmpty: true,
+    });
+    expect(body.data.documents[0].collectionId).toEqual(collection.id);
+    await document.reload();
+    expect(document.collectionId).toEqual(collection.id);
+  });
+
+  it("should use the existing personal collection for the personal collectionId", async () => {
+    const user = await buildUser();
+    const personal = await buildPersonalCollection(user);
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+
+    const res = await server.post("/api/documents.move", user, {
+      body: { id: document.id, collectionId: "personal" },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.documents[0].collectionId).toEqual(personal.id);
+    expect(await Collection.count({ where: { ownerId: user.id } })).toEqual(1);
+  });
+
+  it("should not create the personal collection when turned off", async () => {
+    const team = await buildTeam();
+    team.setPreference(TeamPreference.PersonalDocs, false);
+    await team.save();
+    const user = await buildUser({ teamId: team.id });
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: team.id,
+    });
+
+    const res = await server.post("/api/documents.move", user, {
+      body: { id: document.id, collectionId: "personal" },
+    });
+    expect(res.status).toEqual(403);
+    expect(await Collection.count({ where: { ownerId: user.id } })).toEqual(0);
+  });
+
   it("should fail if attempting to nest doc within itself", async () => {
     const user = await buildUser();
     const document = await buildDocument({
@@ -5181,7 +5951,6 @@ describe("#documents.move", () => {
 
   it("should move the document", async () => {
     const user = await buildUser();
-    // const admin = await buildAdmin({ teamId: user.teamId });
     const document = await buildDocument({
       userId: user.id,
       teamId: user.teamId,
@@ -5341,7 +6110,10 @@ describe("#documents.restore", () => {
 
     expect(archiveRes.status).toEqual(200);
 
-    const anotherCollection = await buildCollection();
+    const anotherCollection = await buildCollection({
+      teamId: user.teamId,
+      permission: null,
+    });
 
     const res = await server.post("/api/documents.restore", user, {
       body: {
@@ -5536,7 +6308,7 @@ describe("#documents.restore", () => {
       collectionId: collection.id,
       teamId: team.id,
     });
-    await withAPIContext(user, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(user, (ctx) => document.destroyWithCtx(ctx));
     await collection.destroy({ hooks: false });
 
     const res = await server.post("/api/documents.restore", user, {
@@ -5565,7 +6337,7 @@ describe("#documents.restore", () => {
       collectionId: collection.id,
       teamId: team.id,
     });
-    await withAPIContext(user, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(user, (ctx) => document.destroyWithCtx(ctx));
     await collection.destroy({ hooks: false });
 
     const res = await server.post("/api/documents.restore", user, {
@@ -5635,7 +6407,7 @@ describe("#documents.restore", () => {
       teamId: user.teamId,
       deprecatedReason: "Outdated",
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.restore", user, {
       body: {
         id: document.id,
@@ -5669,7 +6441,7 @@ describe("#documents.restore", () => {
       parentDocumentId: child.id,
       deprecatedReason: "Grandchild is outdated",
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.restore", user, {
       body: { id: document.id },
     });
@@ -5693,8 +6465,8 @@ describe("#documents.restore", () => {
       collectionId: document.collectionId,
       parentDocumentId: document.id,
     });
-    await withAPIContext(user, (ctx) => childDocument.archiveWithCtx(ctx));
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => childDocument.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.restore", user, {
       body: {
         id: childDocument.id,
@@ -5737,6 +6509,171 @@ describe("#documents.restore", () => {
     expect(body.data.data).toEqual(previous);
   });
 
+  it("should restore the collaborative state to a previous version", async () => {
+    const notifyUpdateSpy = vi
+      .spyOn(APIUpdateExtension, "notifyUpdate")
+      .mockResolvedValue(undefined);
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      text: "original",
+    });
+    const revision = await Revision.createFromDocument(
+      createContext({ user }),
+      document
+    );
+
+    // simulate an edit made in the collaborative editor
+    const updated = parser.parse("updated")?.toJSON();
+    document.content = updated;
+    document.state = Buffer.from(
+      Y.encodeStateAsUpdate(ProsemirrorHelper.toYDoc(updated))
+    );
+    await document.save();
+
+    const res = await server.post("/api/documents.restore", user, {
+      body: {
+        id: document.id,
+        revisionId: revision.id,
+      },
+    });
+    expect(res.status).toEqual(200);
+    expect(notifyUpdateSpy).toHaveBeenCalledWith(document.id, user.id);
+    notifyUpdateSpy.mockRestore();
+
+    const reloaded = await Document.findByPk(document.id, {
+      includeState: true,
+      rejectOnEmpty: true,
+    });
+    const ydoc = new Y.Doc();
+    Y.applyUpdate(ydoc, DocumentHelper.toState(reloaded));
+    expect(yDocToProsemirrorJSON(ydoc, "default")).toEqual(revision.content);
+  });
+
+  it("should wait for the collaboration server to create the initial state", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      text: "original",
+    });
+    const revision = await Revision.createFromDocument(
+      createContext({ user }),
+      document
+    );
+    document.content = parser.parse("updated")?.toJSON();
+    await document.save();
+    expect(document.state).toBeFalsy();
+
+    // hold the row lock that the collaboration server takes on first load
+    let restored = false;
+    let request: ReturnType<typeof server.post> | undefined;
+    await sequelize.transaction(async (transaction) => {
+      await Document.unscoped().findOne({
+        where: { id: document.id },
+        attributes: ["id"],
+        transaction,
+        lock: transaction.LOCK.NO_KEY_UPDATE,
+      });
+      request = server.post("/api/documents.restore", user, {
+        body: {
+          id: document.id,
+          revisionId: revision.id,
+        },
+      });
+      void request.then(() => {
+        restored = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(restored).toEqual(false);
+
+      await Document.unscoped().update(
+        {
+          state: Buffer.from(
+            Y.encodeStateAsUpdate(ProsemirrorHelper.toYDoc("updated"))
+          ),
+        },
+        { where: { id: document.id }, transaction }
+      );
+    });
+
+    const res = await request;
+    expect(res?.status).toEqual(200);
+
+    const reloaded = await Document.findByPk(document.id, {
+      includeState: true,
+      rejectOnEmpty: true,
+    });
+    const ydoc = new Y.Doc();
+    Y.applyUpdate(ydoc, DocumentHelper.toState(reloaded));
+    expect(yDocToProsemirrorJSON(ydoc, "default")).toEqual(revision.content);
+  });
+
+  it("should add the trailing paragraph when restoring a revision", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      content: parser.parse("- item")?.toJSON(),
+    });
+    const revision = await Revision.createFromDocument(
+      createContext({ user }),
+      document
+    );
+    document.state = Buffer.from(
+      Y.encodeStateAsUpdate(ProsemirrorHelper.toYDoc("updated"))
+    );
+    await document.save();
+
+    const res = await server.post("/api/documents.restore", user, {
+      body: {
+        id: document.id,
+        revisionId: revision.id,
+      },
+    });
+    expect(res.status).toEqual(200);
+
+    const reloaded = await Document.findByPk(document.id, {
+      includeState: true,
+      rejectOnEmpty: true,
+    });
+    const ydoc = new Y.Doc();
+    Y.applyUpdate(ydoc, DocumentHelper.toState(reloaded));
+    const state = yDocToProsemirrorJSON(ydoc, "default");
+    expect(state.content?.at(-1)?.type).toEqual("paragraph");
+    expect(reloaded.content?.content?.at(-1)?.type).toEqual("paragraph");
+  });
+
+  it("should restore a revision when the collaboration server cannot be notified", async () => {
+    const notifyUpdateSpy = vi
+      .spyOn(APIUpdateExtension, "notifyUpdate")
+      .mockRejectedValue(new Error("Redis unavailable"));
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const revision = await Revision.createFromDocument(
+      createContext({ user }),
+      document
+    );
+    document.state = Buffer.from(
+      Y.encodeStateAsUpdate(ProsemirrorHelper.toYDoc("updated"))
+    );
+    await document.save();
+
+    const res = await server.post("/api/documents.restore", user, {
+      body: {
+        id: document.id,
+        revisionId: revision.id,
+      },
+    });
+    expect(res.status).toEqual(200);
+    expect(notifyUpdateSpy).toHaveBeenCalled();
+    notifyUpdateSpy.mockRestore();
+  });
+
   it("should not allow restoring a revision in another document", async () => {
     const user = await buildUser();
     const document = await buildDocument({
@@ -5758,15 +6695,106 @@ describe("#documents.restore", () => {
     expect(res.status).toEqual(403);
   });
 
-  it("should not error if document doesn't exist", async () => {
+  it("should not change the collection when restoring a revision", async () => {
+    const user = await buildUser();
+    const collection = await buildCollection({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const anotherCollection = await buildCollection({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      collectionId: collection.id,
+    });
+    const revision = await Revision.createFromDocument(
+      createContext({ user }),
+      document
+    );
+
+    const res = await server.post("/api/documents.restore", user, {
+      body: {
+        id: document.id,
+        collectionId: anotherCollection.id,
+        revisionId: revision.id,
+      },
+    });
+    expect(res.status).toEqual(200);
+
+    await document.reload();
+    expect(document.collectionId).toEqual(collection.id);
+    const reloaded = await Collection.findByPk(collection.id, {
+      includeDocumentStructure: true,
+    });
+    expect(reloaded?.documentStructure?.map((node) => node.id)).toContain(
+      document.id
+    );
+  });
+
+  it("should return the same error for an unknown document", async () => {
     const user = await buildUser();
     const res = await server.post("/api/documents.restore", user, {
       body: {
-        id: "76fe8ba4-4e6a-4a75-8a10-9bf57330b24c",
+        id: faker.string.uuid(),
       },
     });
-    expect(res.status).toEqual(404);
+    expect(res.status).toEqual(403);
   });
+
+  it.each(["active", "archived", "deleted"])(
+    "should return the same error for a %s document in another team",
+    async (state) => {
+      const user = await buildUser();
+      const collection = await buildCollection();
+      const document = await buildDocument({
+        teamId: collection.teamId,
+        collectionId: collection.id,
+        archivedAt: state === "archived" ? new Date() : undefined,
+      });
+      if (state === "deleted") {
+        await document.destroy();
+      }
+      const { documentStructure } = await Collection.findByPk(collection.id, {
+        includeDocumentStructure: true,
+        rejectOnEmpty: true,
+      });
+
+      for (const destId of [undefined, faker.string.uuid()]) {
+        const res = await server.post("/api/documents.restore", user, {
+          body: {
+            id: document.id,
+            collectionId: destId,
+          },
+        });
+        expect(res.status).toEqual(403);
+      }
+
+      const revision = await Revision.createFromDocument(
+        createContext({ user }),
+        document
+      );
+      const res = await server.post("/api/documents.restore", user, {
+        body: {
+          id: document.id,
+          collectionId: faker.string.uuid(),
+          revisionId: revision.id,
+        },
+      });
+      expect(res.status).toEqual(403);
+
+      await document.reload({ paranoid: false });
+      expect(!!document.archivedAt).toEqual(state === "archived");
+      expect(!!document.deletedAt).toEqual(state === "deleted");
+      const reloaded = await Collection.findByPk(collection.id, {
+        includeDocumentStructure: true,
+        rejectOnEmpty: true,
+      });
+      expect(reloaded.documentStructure).toEqual(documentStructure);
+    }
+  );
 
   it("should require authentication", async () => {
     const res = await server.post("/api/documents.restore");
@@ -5806,6 +6834,32 @@ describe("#documents.import", () => {
     expect(body.message).toEqual(
       "body: one of collectionId or parentDocumentId is required"
     );
+  });
+
+  it("should reject an attachment that is not an import upload", async () => {
+    const user = await buildUser();
+    const collection = await buildCollection({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const attachment = await buildAttachment({
+      teamId: user.teamId,
+      userId: user.id,
+    });
+    const deleteFile = vi.spyOn(FileStorage, "deleteFile");
+
+    const res = await server.post("/api/documents.import", user, {
+      body: {
+        collectionId: collection.id,
+        attachmentId: attachment.id,
+      },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(400);
+    expect(body.message).toEqual("Attachment is not an import upload");
+    expect(deleteFile).not.toHaveBeenCalled();
+
+    vi.restoreAllMocks();
   });
 
   it("should error if no file or attachmentId is passed", async () => {
@@ -5895,6 +6949,12 @@ describe("#documents.import", () => {
       collectionId: collection.id,
       parentDocumentId: parentDocument.id,
     });
+    // Publishing copies the parent memberships, the factory does not.
+    await UserMembership.copy(
+      { documentId: parentDocument.id },
+      childDocument,
+      {}
+    );
 
     vi.spyOn(FileStorage, "store").mockResolvedValue(
       undefined as unknown as string
@@ -6010,6 +7070,45 @@ describe("#documents.import", () => {
 });
 
 describe("#documents.create", () => {
+  it("should create the personal collection for the personal collectionId", async () => {
+    const team = await buildTeam();
+    team.setPreference(TeamPreference.PersonalDocs, true);
+    await team.save();
+    const user = await buildUser({ teamId: team.id });
+
+    const res = await server.post("/api/documents.create", user, {
+      body: { collectionId: "personal", title: "First", publish: true },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+
+    const collection = await Collection.findOne({
+      where: { teamId: team.id, ownerId: user.id },
+      rejectOnEmpty: true,
+    });
+    expect(body.data.collectionId).toEqual(collection.id);
+    expect(body.data.ownerId).toEqual(user.id);
+
+    const res2 = await server.post("/api/documents.create", user, {
+      body: { collectionId: "personal", title: "Second", publish: true },
+    });
+    const body2 = await res2.json();
+    expect(res2.status).toEqual(200);
+    expect(body2.data.collectionId).toEqual(collection.id);
+  });
+
+  it("should not create the personal collection when turned off", async () => {
+    const team = await buildTeam();
+    team.setPreference(TeamPreference.PersonalDocs, false);
+    await team.save();
+    const user = await buildUser({ teamId: team.id });
+    const res = await server.post("/api/documents.create", user, {
+      body: { collectionId: "personal", title: "First", publish: true },
+    });
+    expect(res.status).toEqual(403);
+    expect(await Collection.count({ where: { ownerId: user.id } })).toEqual(0);
+  });
+
   it("should replace template variables when a doc is created from a template", async () => {
     const user = await buildUser();
     const text = `This document was created by {author} on {date}`;
@@ -6367,6 +7466,66 @@ describe("#documents.create", () => {
 });
 
 describe("#documents.update", () => {
+  it("should not store an invalid editor version", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      editorVersion: "1.0.0",
+    });
+
+    const res = await server.post("/api/documents.update", user, {
+      headers: { "x-editor-version": "invalid" },
+      body: { id: document.id, title: "Updated" },
+    });
+    expect(res.status).toEqual(200);
+
+    await document.reload();
+    expect(document.editorVersion).toEqual("1.0.0");
+  });
+
+  it("should publish a draft to the personal collection for the personal collectionId", async () => {
+    const team = await buildTeam();
+    team.setPreference(TeamPreference.PersonalDocs, true);
+    await team.save();
+    const user = await buildUser({ teamId: team.id });
+    const document = await buildDraftDocument({
+      userId: user.id,
+      teamId: team.id,
+      collectionId: null,
+    });
+
+    const res = await server.post("/api/documents.update", user, {
+      body: { id: document.id, collectionId: "personal", publish: true },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+
+    const collection = await Collection.findOne({
+      where: { teamId: team.id, ownerId: user.id },
+      rejectOnEmpty: true,
+    });
+    expect(body.data.collectionId).toEqual(collection.id);
+    expect(body.data.publishedAt).toBeTruthy();
+  });
+
+  it("should not create the personal collection when not publishing", async () => {
+    const user = await buildUser();
+    const document = await buildDraftDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      collectionId: null,
+    });
+
+    const res = await server.post("/api/documents.update", user, {
+      body: { id: document.id, collectionId: "personal", title: "Updated" },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.collectionId).toBeFalsy();
+    expect(await Collection.count({ where: { ownerId: user.id } })).toEqual(0);
+  });
+
   describe("deprecatedReason", () => {
     it.each(["archived", "deleted"])(
       "should update the reason for an %s document without changing attribution",
@@ -6507,6 +7666,79 @@ describe("#documents.update", () => {
         },
       });
       expect(res.status).toBe(400);
+    });
+  });
+
+  describe("templateId", () => {
+    it("should set a template the user can read", async () => {
+      const user = await buildUser();
+      const document = await buildDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+      const template = await buildTemplate({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+      const res = await server.post("/api/documents.update", user, {
+        body: { id: document.id, templateId: template.id },
+      });
+      const body = await res.json();
+      expect(res.status).toBe(200);
+      expect(body.data.templateId).toBe(template.id);
+    });
+
+    it("should not set a template from another team", async () => {
+      const user = await buildUser();
+      const document = await buildDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+      const template = await buildTemplate();
+      const res = await server.post("/api/documents.update", user, {
+        body: { id: document.id, templateId: template.id },
+      });
+      expect(res.status).toBe(403);
+      await document.reload();
+      expect(document.templateId).toBeNull();
+    });
+
+    it("should not set a template in a collection the user cannot read", async () => {
+      const user = await buildUser();
+      const document = await buildDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+      const collection = await buildCollection({
+        teamId: user.teamId,
+        permission: null,
+      });
+      const template = await buildTemplate({
+        teamId: user.teamId,
+        collectionId: collection.id,
+      });
+      const res = await server.post("/api/documents.update", user, {
+        body: { id: document.id, templateId: template.id },
+      });
+      expect(res.status).toBe(403);
+    });
+
+    it("should allow saving with an unchanged template that was deleted", async () => {
+      const user = await buildUser();
+      const template = await buildTemplate({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+      const document = await buildDocument({
+        userId: user.id,
+        teamId: user.teamId,
+        templateId: template.id,
+      });
+      await template.destroy();
+      const res = await server.post("/api/documents.update", user, {
+        body: { id: document.id, title: "Updated", templateId: template.id },
+      });
+      expect(res.status).toBe(200);
     });
   });
 
@@ -6714,6 +7946,128 @@ describe("#documents.update", () => {
     expect(res.status).toEqual(403);
   });
 
+  it("should not allow publishing a child draft into an inaccessible collection", async () => {
+    const team = await buildTeam();
+    const admin = await buildAdmin({ teamId: team.id });
+    const user = await buildUser({ teamId: team.id });
+    const collection = await buildCollection({
+      userId: user.id,
+      teamId: team.id,
+    });
+    const privateCollection = await buildCollection({
+      userId: admin.id,
+      teamId: team.id,
+      permission: null,
+    });
+    const parentDocument = await buildDocument({
+      userId: user.id,
+      teamId: team.id,
+      collectionId: collection.id,
+    });
+    const document = await buildDraftDocument({
+      userId: user.id,
+      teamId: team.id,
+      collectionId: null,
+      parentDocumentId: parentDocument.id,
+    });
+    const res = await server.post("/api/documents.update", user, {
+      body: {
+        id: document.id,
+        collectionId: privateCollection.id,
+        publish: true,
+      },
+    });
+    expect(res.status).toEqual(403);
+
+    const reloaded = await Document.unscoped().findByPk(document.id);
+    expect(reloaded?.publishedAt).toBeNull();
+    expect(reloaded?.collectionId).toBeNull();
+  });
+
+  it("should allow publishing a child draft into the parent collection", async () => {
+    const team = await buildTeam();
+    const user = await buildUser({ teamId: team.id });
+    const collection = await buildCollection({
+      userId: user.id,
+      teamId: team.id,
+    });
+    const parentDocument = await buildDocument({
+      userId: user.id,
+      teamId: team.id,
+      collectionId: collection.id,
+    });
+    const document = await buildDraftDocument({
+      userId: user.id,
+      teamId: team.id,
+      collectionId: null,
+      parentDocumentId: parentDocument.id,
+    });
+    const res = await server.post("/api/documents.update", user, {
+      body: {
+        id: document.id,
+        collectionId: collection.id,
+        publish: true,
+      },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.collectionId).toBe(collection.id);
+    expect(body.data.parentDocumentId).toBe(parentDocument.id);
+  });
+
+  it("should publish a child draft at the root of another collection", async () => {
+    const team = await buildTeam();
+    const user = await buildUser({ teamId: team.id });
+    const member = await buildUser({ teamId: team.id });
+    const collection = await buildCollection({
+      userId: user.id,
+      teamId: team.id,
+    });
+    const otherCollection = await buildCollection({
+      userId: user.id,
+      teamId: team.id,
+    });
+    const parentDocument = await buildDocument({
+      userId: user.id,
+      teamId: team.id,
+      collectionId: collection.id,
+    });
+    await UserMembership.create({
+      userId: member.id,
+      documentId: parentDocument.id,
+      permission: DocumentPermission.Read,
+      createdById: user.id,
+    });
+    const document = await buildDraftDocument({
+      userId: user.id,
+      teamId: team.id,
+      collectionId: null,
+      parentDocumentId: parentDocument.id,
+    });
+    const res = await server.post("/api/documents.update", user, {
+      body: {
+        id: document.id,
+        collectionId: otherCollection.id,
+        publish: true,
+      },
+    });
+    expect(res.status).toEqual(200);
+
+    await document.reload();
+    expect(document.collectionId).toBe(otherCollection.id);
+    expect(document.parentDocumentId).toBeNull();
+
+    await otherCollection.reload();
+    expect(otherCollection.documentStructure?.map((node) => node.id)).toContain(
+      document.id
+    );
+
+    const membership = await UserMembership.findOne({
+      where: { userId: member.id, documentId: document.id },
+    });
+    expect(membership).toBeNull();
+  });
+
   it("should fail to update an invalid icon value", async () => {
     const user = await buildUser();
     const document = await buildDocument({
@@ -6823,7 +8177,7 @@ describe("#documents.update", () => {
       userId: user.id,
       teamId: user.teamId,
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.update", user, {
       body: {
         id: document.id,
@@ -7443,6 +8797,61 @@ describe("#documents.unpublish", () => {
     expect(reloaded!.createdById).toEqual(user.id);
   });
 
+  it("should remove the collection and parent when detaching", async () => {
+    const user = await buildUser();
+    const parentDocument = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      collectionId: parentDocument.collectionId,
+      parentDocumentId: parentDocument.id,
+    });
+    const res = await server.post("/api/documents.unpublish", user, {
+      body: {
+        id: document.id,
+        detach: true,
+      },
+    });
+    expect(res.status).toEqual(200);
+
+    const reloaded = await Document.unscoped().findByPk(document.id);
+    expect(reloaded?.publishedAt).toBeNull();
+    expect(reloaded?.collectionId).toBeNull();
+    expect(reloaded?.parentDocumentId).toBeNull();
+  });
+
+  it("should disable public shares when unpublishing a document", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const share = await buildShare({
+      documentId: document.id,
+      teamId: user.teamId,
+      userId: user.id,
+    });
+    const res = await server.post("/api/documents.unpublish", user, {
+      body: {
+        id: document.id,
+      },
+    });
+    expect(res.status).toEqual(200);
+
+    const reloaded = await Share.unscoped().findByPk(share.id);
+    expect(reloaded!.published).toEqual(false);
+
+    const infoRes = await server.post("/api/shares.info", {
+      body: {
+        id: share.id,
+      },
+    });
+    expect(infoRes.status).toEqual(404);
+  });
+
   it("should unpublish a document with archived children", async () => {
     const user = await buildUser();
     const document = await buildDocument({
@@ -7454,7 +8863,7 @@ describe("#documents.unpublish", () => {
       teamId: user.teamId,
       parentDocumentId: document.id,
     });
-    await withAPIContext(user, (ctx) => child.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => child.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.unpublish", user, {
       body: {
         id: document.id,
@@ -7513,7 +8922,7 @@ describe("#documents.unpublish", () => {
       userId: user.id,
       teamId: user.teamId,
     });
-    await withAPIContext(user, (ctx) => document.destroyWithCtx(ctx));
+    await withContext(user, (ctx) => document.destroyWithCtx(ctx));
     const res = await server.post("/api/documents.unpublish", user, {
       body: {
         id: document.id,
@@ -7528,7 +8937,7 @@ describe("#documents.unpublish", () => {
       userId: user.id,
       teamId: user.teamId,
     });
-    await withAPIContext(user, (ctx) => document.archiveWithCtx(ctx));
+    await withContext(user, (ctx) => document.archiveWithCtx(ctx));
     const res = await server.post("/api/documents.unpublish", user, {
       body: {
         id: document.id,
@@ -7935,6 +9344,105 @@ describe("#documents.users", () => {
     expect(memberIds).toContain(bret.id);
     expect(memberIds).toContain(ken.id);
   });
+
+  it("should return the creator and members of a shared draft", async () => {
+    const owner = await buildUser();
+    const [member, other] = await Promise.all([
+      buildUser({ teamId: owner.teamId }),
+      buildUser({ teamId: owner.teamId }),
+    ]);
+    const collection = await buildCollection({
+      teamId: owner.teamId,
+      userId: owner.id,
+    });
+    const document = await buildDraftDocument({
+      collectionId: collection.id,
+      userId: owner.id,
+      teamId: owner.teamId,
+    });
+    await Promise.all([
+      UserMembership.create({
+        userId: member.id,
+        documentId: document.id,
+        permission: DocumentPermission.ReadWrite,
+        createdById: owner.id,
+      }),
+      UserMembership.create({
+        userId: other.id,
+        collectionId: collection.id,
+        permission: CollectionPermission.ReadWrite,
+        createdById: owner.id,
+      }),
+    ]);
+
+    const res = await server.post("/api/documents.users", member, {
+      body: {
+        id: document.id,
+      },
+    });
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    const memberIds = body.data.map((u: User) => u.id);
+    expect(memberIds).toContain(owner.id);
+    expect(memberIds).toContain(member.id);
+    expect(memberIds).not.toContain(other.id);
+  });
+
+  it("should return the creator of a shared draft without a collection", async () => {
+    const owner = await buildUser();
+    const member = await buildUser({ teamId: owner.teamId });
+    const document = await buildDraftDocument({
+      collectionId: null,
+      userId: owner.id,
+      teamId: owner.teamId,
+    });
+    await UserMembership.create({
+      userId: member.id,
+      documentId: document.id,
+      permission: DocumentPermission.ReadWrite,
+      createdById: owner.id,
+    });
+
+    const res = await server.post("/api/documents.users", member, {
+      body: {
+        id: document.id,
+        userId: owner.id,
+      },
+    });
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(body.data.map((u: User) => u.id)).toEqual([owner.id]);
+  });
+
+  it("should not allow guests to list users", async () => {
+    const owner = await buildUser();
+    const guest = await buildGuestUser({ teamId: owner.teamId });
+    const collection = await buildCollection({
+      teamId: owner.teamId,
+      userId: owner.id,
+      permission: CollectionPermission.ReadWrite,
+    });
+    const document = await buildDocument({
+      collectionId: collection.id,
+      userId: owner.id,
+      teamId: owner.teamId,
+    });
+    await UserMembership.create({
+      userId: guest.id,
+      documentId: document.id,
+      permission: DocumentPermission.Read,
+      createdById: owner.id,
+    });
+
+    const res = await server.post("/api/documents.users", guest, {
+      body: {
+        id: document.id,
+      },
+    });
+    expect(res.status).toBe(403);
+  });
 });
 
 describe("document permission management authorization", () => {
@@ -8147,6 +9655,26 @@ describe("#documents.add_user", () => {
       DocumentPermission.ReadWrite
     );
   });
+
+  it("should record notify in the event data", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const member = await buildUser({ teamId: user.teamId });
+
+    const res = await server.post("/api/documents.add_user", user, {
+      body: { id: document.id, userId: member.id, notify: false },
+    });
+
+    expect(res.status).toEqual(200);
+    const event = await Event.findOne({
+      where: { name: "documents.add_user", documentId: document.id },
+      rejectOnEmpty: true,
+    });
+    expect(event.data).toMatchObject({ isNew: true, notify: false });
+  });
 });
 
 describe("#documents.remove_user", () => {
@@ -8168,7 +9696,7 @@ describe("#documents.remove_user", () => {
     expect(res.status).toEqual(401);
   });
 
-  it("should require authorization", async () => {
+  it("should return 404 for a document in another team", async () => {
     const document = await buildDocument();
     const user = await buildUser();
     const anotherUser = await buildUser({
@@ -8180,7 +9708,7 @@ describe("#documents.remove_user", () => {
         userId: anotherUser.id,
       },
     });
-    expect(res.status).toEqual(403);
+    expect(res.status).toEqual(404);
   });
 
   it("should remove user from document", async () => {
@@ -8268,6 +9796,55 @@ describe("#documents.remove_user", () => {
 });
 
 describe("#documents.add_group", () => {
+  it("should preserve existing permission when permission is omitted", async () => {
+    const user = await buildUser();
+    const collection = await buildCollection({
+      teamId: user.teamId,
+      createdById: user.id,
+      permission: null,
+    });
+    const document = await buildDocument({
+      collectionId: collection.id,
+      createdById: user.id,
+      teamId: user.teamId,
+    });
+    const group = await buildGroup({ teamId: user.teamId });
+    const membership = await GroupMembership.create({
+      createdById: user.id,
+      documentId: document.id,
+      groupId: group.id,
+      permission: DocumentPermission.Admin,
+    });
+
+    const res = await server.post("/api/documents.add_group", user, {
+      body: { id: document.id, groupId: group.id },
+    });
+
+    expect(res.status).toEqual(200);
+    await membership.reload();
+    expect(membership.permission).toEqual(DocumentPermission.Admin);
+  });
+
+  it("should record notify in the event data", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const group = await buildGroup({ teamId: user.teamId });
+
+    const res = await server.post("/api/documents.add_group", user, {
+      body: { id: document.id, groupId: group.id, notify: false },
+    });
+
+    expect(res.status).toEqual(200);
+    const event = await Event.findOne({
+      where: { name: "documents.add_group", documentId: document.id },
+      rejectOnEmpty: true,
+    });
+    expect(event.data).toMatchObject({ isNew: true, notify: false });
+  });
+
   it("should require id", async () => {
     const user = await buildUser();
     const res = await server.post("/api/documents.add_group", user);
@@ -8288,7 +9865,7 @@ describe("#documents.add_group", () => {
     expect(res.status).toEqual(401);
   });
 
-  it("should require authorization", async () => {
+  it("should return 404 for a document in another team", async () => {
     const document = await buildDocument();
     const user = await buildUser();
     const group = await buildGroup({
@@ -8300,7 +9877,7 @@ describe("#documents.add_group", () => {
         groupId: group.id,
       },
     });
-    expect(res.status).toEqual(403);
+    expect(res.status).toEqual(404);
   });
 
   it("should require group in team", async () => {
@@ -8471,7 +10048,7 @@ describe("#documents.remove_group", () => {
     expect(res.status).toEqual(401);
   });
 
-  it("should require authorization", async () => {
+  it("should return 404 for a document in another team", async () => {
     const document = await buildDocument();
     const user = await buildUser();
     const group = await buildGroup({
@@ -8483,7 +10060,7 @@ describe("#documents.remove_group", () => {
         groupId: group.id,
       },
     });
-    expect(res.status).toEqual(403);
+    expect(res.status).toEqual(404);
   });
 
   it("should require group in team", async () => {
@@ -8578,6 +10155,55 @@ describe("#documents.remove_group", () => {
 
     expect(res.status).toEqual(404);
   });
+
+  it("should not remove group with access inherited from a parent", async () => {
+    const user = await buildUser();
+    const collection = await buildCollection({
+      teamId: user.teamId,
+      createdById: user.id,
+      permission: null,
+    });
+    const parentDocument = await buildDocument({
+      collectionId: collection.id,
+      createdById: user.id,
+      teamId: user.teamId,
+    });
+    const document = await buildDocument({
+      collectionId: collection.id,
+      parentDocumentId: parentDocument.id,
+      createdById: user.id,
+      teamId: user.teamId,
+    });
+    const group = await buildGroup({
+      teamId: user.teamId,
+    });
+    const sourceMembership = await GroupMembership.create({
+      createdById: user.id,
+      documentId: parentDocument.id,
+      groupId: group.id,
+      permission: DocumentPermission.ReadWrite,
+    });
+    await GroupMembership.create({
+      createdById: user.id,
+      documentId: document.id,
+      groupId: group.id,
+      permission: DocumentPermission.ReadWrite,
+      sourceId: sourceMembership.id,
+    });
+
+    const res = await server.post("/api/documents.remove_group", user, {
+      body: {
+        id: document.id,
+        groupId: group.id,
+      },
+    });
+    expect(res.status).toEqual(400);
+    expect(
+      await GroupMembership.count({
+        where: { documentId: document.id, groupId: group.id },
+      })
+    ).not.toEqual(0);
+  });
 });
 
 describe("#documents.memberships", () => {
@@ -8666,9 +10292,96 @@ describe("#documents.memberships", () => {
 });
 
 describe("#documents.duplicate", () => {
+  it("should create the personal collection for the personal collectionId", async () => {
+    const team = await buildTeam();
+    team.setPreference(TeamPreference.PersonalDocs, true);
+    await team.save();
+    const user = await buildUser({ teamId: team.id });
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: team.id,
+    });
+
+    const res = await server.post("/api/documents.duplicate", user, {
+      body: { id: document.id, collectionId: "personal", publish: true },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+
+    const collection = await Collection.findOne({
+      where: { teamId: team.id, ownerId: user.id },
+      rejectOnEmpty: true,
+    });
+    expect(body.data.documents[0].collectionId).toEqual(collection.id);
+    await document.reload();
+    expect(document.collectionId).not.toEqual(collection.id);
+  });
+
+  it("should accept the personal collectionId with a parent in the personal collection", async () => {
+    const user = await buildUser();
+    const personal = await buildPersonalCollection(user);
+    const parent = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      collectionId: personal.id,
+    });
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+
+    const res = await server.post("/api/documents.duplicate", user, {
+      body: {
+        id: document.id,
+        collectionId: "personal",
+        parentDocumentId: parent.id,
+        publish: true,
+      },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.documents[0].collectionId).toEqual(personal.id);
+    expect(body.data.documents[0].parentDocumentId).toEqual(parent.id);
+  });
+
   it("should require authentication", async () => {
     const res = await server.post("/api/documents.duplicate");
     expect(res.status).toEqual(401);
+  });
+
+  it("should fail with status 403 for an unknown collectionId", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+
+    const res = await server.post("/api/documents.duplicate", user, {
+      body: {
+        id: document.id,
+        collectionId: faker.string.uuid(),
+        publish: true,
+      },
+    });
+
+    expect(res.status).toEqual(403);
+  });
+
+  it("should fail with status 403 when copying comments and commenting is disabled", async () => {
+    const team = await buildTeam();
+    team.setPreference(TeamPreference.Commenting, CommentingAccess.None);
+    await team.save();
+    const user = await buildUser({ teamId: team.id });
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+
+    const res = await server.post("/api/documents.duplicate", user, {
+      body: { id: document.id, comments: true },
+    });
+
+    expect(res.status).toEqual(403);
   });
 
   it("should duplicate a document with fullWidth property", async () => {
@@ -8723,6 +10436,86 @@ describe("#documents.duplicate", () => {
     expect(body.data.documents).toHaveLength(2);
     expect(body.data.documents[0].fullWidth).toBe(true);
     expect(body.data.documents[1].fullWidth).toBe(true);
+  });
+
+  it("should not duplicate other users' drafts below a shared document", async () => {
+    const author = await buildUser();
+    const invitee = await buildUser({ teamId: author.teamId });
+    const source = await buildCollection({
+      teamId: author.teamId,
+      userId: author.id,
+      permission: null,
+    });
+    const destination = await buildCollection({
+      teamId: author.teamId,
+      permission: CollectionPermission.ReadWrite,
+    });
+    const parent = await buildDocument({
+      teamId: author.teamId,
+      userId: author.id,
+      collectionId: source.id,
+    });
+    const publishedChild = await buildDocument({
+      teamId: author.teamId,
+      userId: author.id,
+      collectionId: source.id,
+      parentDocumentId: parent.id,
+    });
+    const draftBefore = await buildDraftDocument({
+      teamId: author.teamId,
+      userId: author.id,
+      collectionId: source.id,
+      parentDocumentId: parent.id,
+    });
+
+    const addUser = await server.post("/api/documents.add_user", author, {
+      body: {
+        id: parent.id,
+        userId: invitee.id,
+        permission: DocumentPermission.Read,
+      },
+    });
+    expect(addUser.status).toEqual(200);
+
+    const draftAfter = await buildDraftDocument({
+      teamId: author.teamId,
+      userId: author.id,
+      collectionId: source.id,
+      parentDocumentId: parent.id,
+    });
+    const nestedDraft = await buildDraftDocument({
+      teamId: author.teamId,
+      userId: author.id,
+      collectionId: source.id,
+      parentDocumentId: publishedChild.id,
+    });
+
+    const res = await server.post("/api/documents.duplicate", invitee, {
+      body: {
+        id: parent.id,
+        recursive: true,
+        collectionId: destination.id,
+        publish: false,
+      },
+    });
+    const body = await res.json();
+
+    expect(res.status).toEqual(200);
+    const copyIds = body.data.documents.map((doc: { id: string }) => doc.id);
+    expect(copyIds).toHaveLength(2);
+
+    const copies = await Document.unscoped().findAll({
+      where: { id: copyIds },
+    });
+    const sourceIds = copies.map(
+      (copy) => copy.sourceMetadata?.originalDocumentId
+    );
+    expect(sourceIds).toEqual(
+      expect.arrayContaining([parent.id, publishedChild.id])
+    );
+    expect(sourceIds).not.toContain(draftBefore.id);
+    expect(sourceIds).not.toContain(draftAfter.id);
+    expect(sourceIds).not.toContain(nestedDraft.id);
   });
 
   it("should allow duplicating from a read-only collection into a writable one", async () => {
@@ -8948,6 +10741,54 @@ describe("#documents.empty_trash", () => {
     expect(res.status).toEqual(403);
     expect(body).toMatchSnapshot();
   });
+  it("should not delete trashed drafts of other collection members", async () => {
+    const admin = await buildAdmin();
+    const other = await buildUser({ teamId: admin.teamId });
+    const collection = await buildCollection({ teamId: admin.teamId });
+    const otherDraft = await buildDraftDocument({
+      userId: other.id,
+      teamId: admin.teamId,
+      collectionId: collection.id,
+    });
+    const otherDocument = await buildDocument({
+      userId: other.id,
+      teamId: admin.teamId,
+      collectionId: collection.id,
+    });
+    await withContext(other, (ctx) => otherDraft.destroyWithCtx(ctx));
+    await withContext(other, (ctx) => otherDocument.destroyWithCtx(ctx));
+    const schedule = vi.spyOn(EmptyTrashTask.prototype, "schedule");
+
+    const res = await server.post("/api/documents.empty_trash", admin);
+    expect(res.status).toEqual(200);
+    expect(schedule).toHaveBeenCalledWith({
+      documentIds: [otherDocument.id],
+    });
+  });
+  it("should not delete trashed documents in another user's personal collection", async () => {
+    const admin = await buildAdmin();
+    const owner = await buildUser({ teamId: admin.teamId });
+    const personal = await buildPersonalCollection(owner);
+    const document = await buildDocument({
+      userId: owner.id,
+      teamId: admin.teamId,
+      collectionId: personal.id,
+    });
+    await UserMembership.create({
+      createdById: owner.id,
+      documentId: document.id,
+      userId: admin.id,
+      permission: DocumentPermission.Read,
+    });
+    await withContext(owner, (ctx) => document.destroyWithCtx(ctx));
+    const schedule = vi.spyOn(EmptyTrashTask.prototype, "schedule");
+
+    const res = await server.post("/api/documents.empty_trash", admin);
+    expect(res.status).toEqual(200);
+    expect(schedule.mock.calls.flat()).not.toContainEqual({
+      documentIds: expect.arrayContaining([document.id]),
+    });
+  });
 });
 
 describe("#documents.documents", () => {
@@ -9080,5 +10921,490 @@ describe("#documents.documents", () => {
 
     expect(res.status).toBe(403);
     expect(body).toMatchSnapshot();
+  });
+});
+
+describe("document owners", () => {
+  it("should set owners when creating a document", async () => {
+    const user = await buildUser();
+    const owner = await buildUser({ teamId: user.teamId });
+    const res = await server.post("/api/documents.create", user, {
+      body: { title: "Owned", ownerIds: [owner.id, owner.id] },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.ownerIds).toEqual([owner.id]);
+
+    const events = await Event.findAll({
+      where: { name: "documents.add_owner", documentId: body.data.id },
+    });
+    expect(events.map((event) => event.userId)).toEqual([owner.id]);
+  });
+
+  it("should not allow an editor to create a document they own", async () => {
+    const user = await buildUser();
+    const collection = await buildCollection({
+      teamId: user.teamId,
+      permission: CollectionPermission.ReadWrite,
+    });
+    const res = await server.post("/api/documents.create", user, {
+      body: {
+        title: "Owned",
+        collectionId: collection.id,
+        publish: true,
+        ownerIds: [user.id],
+      },
+    });
+    expect(res.status).toEqual(403);
+    expect(
+      await Document.count({ where: { collectionId: collection.id } })
+    ).toEqual(0);
+  });
+
+  it("should allow a user that can manage the document to change owners", async () => {
+    const admin = await buildAdmin();
+    const owner = await buildUser({ teamId: admin.teamId });
+    const other = await buildAdmin({ teamId: admin.teamId });
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+      ownerIds: [owner.id],
+    });
+
+    const res = await server.post("/api/documents.update", admin, {
+      body: { id: document.id, ownerIds: [other.id] },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.ownerIds).toEqual([other.id]);
+    expect(body.policies[0].abilities.manageOwners).toBe(true);
+
+    await document.reload();
+    expect(document.ownerIds).toEqual([other.id]);
+
+    const events = await Event.findAll({
+      where: {
+        documentId: document.id,
+        name: ["documents.add_owner", "documents.remove_owner"],
+      },
+    });
+    expect(events.map((event) => [event.name, event.userId])).toEqual(
+      expect.arrayContaining([
+        ["documents.add_owner", other.id],
+        ["documents.remove_owner", owner.id],
+      ])
+    );
+    expect(events).toHaveLength(2);
+  });
+
+  it("should not allow an editor to send owners, even when unchanged", async () => {
+    const user = await buildUser();
+    const owner = await buildUser({ teamId: user.teamId });
+    const collection = await buildCollection({
+      teamId: user.teamId,
+      permission: CollectionPermission.ReadWrite,
+    });
+    const document = await buildDocument({
+      teamId: user.teamId,
+      collectionId: collection.id,
+      ownerIds: [owner.id],
+    });
+
+    const res = await server.post("/api/documents.update", user, {
+      body: { id: document.id, title: "Renamed", ownerIds: [owner.id] },
+    });
+    expect(res.status).toEqual(403);
+    await document.reload();
+    expect(document.title).not.toEqual("Renamed");
+  });
+
+  it.each([
+    ["a viewer", (teamId: string) => buildViewer({ teamId })],
+    ["a guest", (teamId: string) => buildGuestUser({ teamId })],
+    [
+      "a suspended user",
+      (teamId: string) => buildUser({ teamId, suspendedAt: new Date() }),
+    ],
+    ["a user in another team", () => buildUser()],
+  ])("should not allow %s to be an owner", async (_, build) => {
+    const admin = await buildAdmin();
+    const candidate = await build(admin.teamId);
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+    });
+
+    const res = await server.post("/api/documents.update", admin, {
+      body: { id: document.id, ownerIds: [candidate.id] },
+    });
+    expect(res.status).toEqual(400);
+    await document.reload();
+    expect(document.ownerIds).toEqual([]);
+  });
+
+  it("should allow owners to be changed when an existing owner is suspended", async () => {
+    const admin = await buildAdmin();
+    const suspended = await buildUser({ teamId: admin.teamId });
+    const other = await buildUser({ teamId: admin.teamId });
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+      ownerIds: [suspended.id],
+    });
+    await suspended.update({ suspendedAt: new Date() });
+
+    const added = await server.post("/api/documents.update", admin, {
+      body: { id: document.id, ownerIds: [suspended.id, other.id] },
+    });
+    expect(added.status).toEqual(200);
+    await document.reload();
+    expect(document.ownerIds).toEqual([suspended.id, other.id]);
+
+    const removed = await server.post("/api/documents.update", admin, {
+      body: { id: document.id, ownerIds: [other.id] },
+    });
+    expect(removed.status).toEqual(200);
+    await document.reload();
+    expect(document.ownerIds).toEqual([other.id]);
+  });
+
+  it("should give added owners the manage permission", async () => {
+    const admin = await buildAdmin();
+    const owner = await buildUser({ teamId: admin.teamId });
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+    });
+
+    const res = await server.post("/api/documents.update", admin, {
+      body: { id: document.id, ownerIds: [owner.id, admin.id] },
+    });
+    expect(res.status).toEqual(200);
+
+    const memberships = await UserMembership.findAll({
+      where: { documentId: document.id },
+    });
+    expect(
+      memberships.map((membership) => [
+        membership.userId,
+        membership.permission,
+      ])
+    ).toEqual(
+      expect.arrayContaining([
+        [owner.id, DocumentPermission.Admin],
+        [admin.id, DocumentPermission.Admin],
+      ])
+    );
+    expect(memberships).toHaveLength(2);
+  });
+
+  it("should add an owner with documents.add_user", async () => {
+    const admin = await buildAdmin();
+    const owner = await buildUser({ teamId: admin.teamId });
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+    });
+    await UserMembership.create({
+      documentId: document.id,
+      userId: owner.id,
+      createdById: admin.id,
+      permission: DocumentPermission.Read,
+    });
+
+    const res = await server.post("/api/documents.add_user", admin, {
+      body: { id: document.id, userId: owner.id, owner: true },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.memberships[0].permission).toEqual(
+      DocumentPermission.Admin
+    );
+    expect(body.data.documents[0].ownerIds).toEqual([owner.id]);
+
+    await document.reload();
+    expect(document.ownerIds).toEqual([owner.id]);
+  });
+
+  it("should allow a user to make themselves an owner", async () => {
+    const admin = await buildAdmin();
+    const document = await buildDocument({ teamId: admin.teamId });
+
+    const res = await server.post("/api/documents.add_user", admin, {
+      body: { id: document.id, userId: admin.id, owner: true },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.memberships[0].permission).toEqual(
+      DocumentPermission.Admin
+    );
+    expect(body.data.documents[0].ownerIds).toEqual([admin.id]);
+  });
+
+  it("should allow an owner to stop being an owner and keep their access", async () => {
+    const admin = await buildAdmin();
+    const document = await buildDocument({
+      teamId: admin.teamId,
+      ownerIds: [admin.id],
+    });
+    await UserMembership.create({
+      documentId: document.id,
+      userId: admin.id,
+      createdById: admin.id,
+      permission: DocumentPermission.Admin,
+    });
+
+    const res = await server.post("/api/documents.add_user", admin, {
+      body: {
+        id: document.id,
+        userId: admin.id,
+        permission: DocumentPermission.Admin,
+        owner: false,
+      },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.documents[0].ownerIds).toEqual([]);
+    expect(body.data.memberships[0].permission).toEqual(
+      DocumentPermission.Admin
+    );
+  });
+
+  it("should not allow a user to change their own access", async () => {
+    const user = await buildAdmin();
+    const document = await buildDocument({ teamId: user.teamId });
+    await UserMembership.create({
+      documentId: document.id,
+      userId: user.id,
+      createdById: user.id,
+      permission: DocumentPermission.ReadWrite,
+    });
+
+    const res = await server.post("/api/documents.add_user", user, {
+      body: {
+        id: document.id,
+        userId: user.id,
+        permission: DocumentPermission.Admin,
+        owner: false,
+      },
+    });
+    expect(res.status).toEqual(200);
+    const membership = await UserMembership.findOne({
+      where: { documentId: document.id, userId: user.id },
+      rejectOnEmpty: true,
+    });
+    expect(membership.permission).toEqual(DocumentPermission.ReadWrite);
+  });
+
+  it("should not add more than the maximum owners", async () => {
+    const admin = await buildAdmin();
+    const owner = await buildUser({ teamId: admin.teamId });
+    const owners = await Promise.all(
+      Array.from({ length: DocumentValidation.maxOwners }, () =>
+        buildUser({ teamId: admin.teamId })
+      )
+    );
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+      ownerIds: owners.map((user) => user.id),
+    });
+
+    const res = await server.post("/api/documents.add_user", admin, {
+      body: { id: document.id, userId: owner.id, owner: true },
+    });
+    expect(res.status).toEqual(400);
+    await document.reload();
+    expect(document.ownerIds).toHaveLength(DocumentValidation.maxOwners);
+  });
+
+  it("should require the manage permission for owners", async () => {
+    const admin = await buildAdmin();
+    const owner = await buildUser({ teamId: admin.teamId });
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+    });
+
+    const res = await server.post("/api/documents.add_user", admin, {
+      body: {
+        id: document.id,
+        userId: owner.id,
+        owner: true,
+        permission: DocumentPermission.Read,
+      },
+    });
+    expect(res.status).toEqual(400);
+  });
+
+  it("should not add a guest as an owner with documents.add_user", async () => {
+    const admin = await buildAdmin();
+    const guest = await buildGuestUser({ teamId: admin.teamId });
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+    });
+
+    const res = await server.post("/api/documents.add_user", admin, {
+      body: { id: document.id, userId: guest.id, owner: true },
+    });
+    expect(res.status).toEqual(400);
+    expect(
+      await UserMembership.count({ where: { documentId: document.id } })
+    ).toEqual(0);
+  });
+
+  it("should not allow a viewer that is an owner to make themselves an owner", async () => {
+    const admin = await buildAdmin();
+    const viewer = await buildViewer({ teamId: admin.teamId });
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+      ownerIds: [viewer.id],
+    });
+    await UserMembership.create({
+      documentId: document.id,
+      userId: viewer.id,
+      createdById: admin.id,
+      permission: DocumentPermission.ReadWrite,
+    });
+
+    const res = await server.post("/api/documents.add_user", viewer, {
+      body: { id: document.id, userId: viewer.id, owner: true },
+    });
+    expect(res.status).toEqual(403);
+    const membership = await UserMembership.findOne({
+      where: { documentId: document.id, userId: viewer.id },
+      rejectOnEmpty: true,
+    });
+    expect(membership.permission).toEqual(DocumentPermission.ReadWrite);
+  });
+
+  it("should not add a viewer that is already an owner as an owner", async () => {
+    const admin = await buildAdmin();
+    const viewer = await buildViewer({ teamId: admin.teamId });
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+      ownerIds: [viewer.id],
+    });
+
+    const res = await server.post("/api/documents.add_user", admin, {
+      body: { id: document.id, userId: viewer.id, owner: true },
+    });
+    expect(res.status).toEqual(400);
+    expect(
+      await UserMembership.count({ where: { documentId: document.id } })
+    ).toEqual(0);
+  });
+
+  it.each([
+    ["a lower permission", { permission: DocumentPermission.ReadWrite }],
+    [
+      "owner set to false",
+      { permission: DocumentPermission.Admin, owner: false },
+    ],
+  ])(
+    "should remove an owner when documents.add_user is called with %s",
+    async (_, params) => {
+      const admin = await buildAdmin();
+      const owner = await buildUser({ teamId: admin.teamId });
+      const document = await buildDocument({
+        userId: admin.id,
+        teamId: admin.teamId,
+        ownerIds: [owner.id],
+      });
+      await UserMembership.create({
+        documentId: document.id,
+        userId: owner.id,
+        createdById: admin.id,
+        permission: DocumentPermission.Admin,
+      });
+
+      const res = await server.post("/api/documents.add_user", admin, {
+        body: { id: document.id, userId: owner.id, ...params },
+      });
+      const body = await res.json();
+      expect(res.status).toEqual(200);
+      expect(body.data.memberships[0].permission).toEqual(params.permission);
+      expect(body.data.documents[0].ownerIds).toEqual([]);
+
+      await document.reload();
+      expect(document.ownerIds).toEqual([]);
+
+      const events = await Event.findAll({
+        where: { documentId: document.id, name: "documents.remove_owner" },
+      });
+      expect(events.map((event) => event.userId)).toEqual([owner.id]);
+    }
+  );
+
+  it("should remove an owner when their access is removed", async () => {
+    const admin = await buildAdmin();
+    const owner = await buildUser({ teamId: admin.teamId });
+    const other = await buildUser({ teamId: admin.teamId });
+    const document = await buildDocument({
+      userId: admin.id,
+      teamId: admin.teamId,
+      ownerIds: [owner.id, other.id],
+    });
+    await UserMembership.create({
+      documentId: document.id,
+      userId: owner.id,
+      createdById: admin.id,
+      permission: DocumentPermission.Admin,
+    });
+
+    const res = await server.post("/api/documents.remove_user", admin, {
+      body: { id: document.id, userId: owner.id },
+    });
+    expect(res.status).toEqual(200);
+
+    await document.reload();
+    expect(document.ownerIds).toEqual([other.id]);
+  });
+
+  it("should filter documents by owner", async () => {
+    const user = await buildUser();
+    const owner = await buildUser({ teamId: user.teamId });
+    const owned = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      title: "Ownership handbook",
+      ownerIds: [owner.id],
+    });
+    await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      title: "Ownership notes",
+    });
+
+    const filters = [{ field: "ownerIds", operator: "eq", value: owner.id }];
+
+    const list = await server.post("/api/documents.list", user, {
+      body: { filters },
+    });
+    const listBody = await list.json();
+    expect(list.status).toEqual(200);
+    expect(listBody.data.map((d: { id: string }) => d.id)).toEqual([owned.id]);
+
+    const search = await server.post("/api/documents.search", user, {
+      body: { query: "ownership", filters },
+    });
+    const searchBody = await search.json();
+    expect(search.status).toEqual(200);
+    expect(
+      searchBody.data.map((r: { document: { id: string } }) => r.document.id)
+    ).toEqual([owned.id]);
+  });
+
+  it("should reject unsupported operators for the owner filter", async () => {
+    const user = await buildUser();
+    const res = await server.post("/api/documents.list", user, {
+      body: {
+        filters: [{ field: "ownerIds", operator: "neq", value: user.id }],
+      },
+    });
+    expect(res.status).toEqual(400);
   });
 });

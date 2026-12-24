@@ -4,13 +4,15 @@ import { isInTable, moveTableRow, selectedRect } from "prosemirror-tables";
 import Node from "./Node";
 import { cn } from "../styles/utils";
 import {
+  cellWidget,
   getCellSpan,
   setSpanPosition,
   trackSpanPosition,
   untrackSpanPosition,
 } from "../lib/table";
+import { focusEditor } from "../lib/focusEditor";
 import { EditorStyleHelper } from "../styles/EditorStyleHelper";
-import { Decoration, DecorationSet } from "prosemirror-view";
+import { type Decoration, DecorationSet } from "prosemirror-view";
 import type { EditorView } from "prosemirror-view";
 import { Plugin } from "prosemirror-state";
 import { addRowBefore, selectRow, selectTable } from "../commands/table";
@@ -163,8 +165,8 @@ function buildRowDragIndicator(pos: number, isMovingDown: boolean): Decoration {
     ? EditorStyleHelper.tableDragIndicatorBottom
     : EditorStyleHelper.tableDragIndicatorTop;
 
-  return Decoration.widget(
-    pos + 1,
+  return cellWidget(
+    pos,
     () => {
       const indicator = document.createElement("div");
       indicator.className = className;
@@ -243,8 +245,8 @@ export default class TableRow extends Node {
         first: index === 0,
       });
 
-      return Decoration.widget(
-        pos + 1,
+      return cellWidget(
+        pos,
         (view, getPos) => {
           const plus = document.createElement("a");
           plus.role = "button";
@@ -302,8 +304,8 @@ export default class TableRow extends Node {
                   });
 
                   decorations.push(
-                    Decoration.widget(
-                      pos + 1,
+                    cellWidget(
+                      pos,
                       () => {
                         const grip = document.createElement("a");
                         grip.role = "button";
@@ -325,8 +327,8 @@ export default class TableRow extends Node {
                 });
 
                 decorations.push(
-                  Decoration.widget(
-                    pos + 1,
+                  cellWidget(
+                    pos,
                     (view, getPos) => {
                       const grip = document.createElement("a");
                       grip.role = "button";
@@ -375,7 +377,7 @@ export default class TableRow extends Node {
                 event.stopImmediatePropagation();
                 const index = Number(targetAddRow.getAttribute("data-index"));
 
-                addRowBefore({ index })(view.state, view.dispatch);
+                addRowBefore({ index })(view.state, view.dispatch, view);
                 return true;
               }
 
@@ -386,6 +388,7 @@ export default class TableRow extends Node {
                 event.preventDefault();
                 event.stopImmediatePropagation();
                 selectTable()(view.state, view.dispatch);
+                focusEditor(view);
                 return true;
               }
 
@@ -403,6 +406,7 @@ export default class TableRow extends Node {
                   view.state,
                   view.dispatch
                 );
+                focusEditor(view);
 
                 // Setup drag tracking for potential drag operation
                 setupRowDragTracking(view, targetGripRow, rowIndex);

@@ -1,13 +1,19 @@
 import type { Attrs, Node, Schema } from "prosemirror-model";
 import { TableMap, type MutableAttrs } from "prosemirror-tables";
-import type { EditorView } from "prosemirror-view";
+import { Decoration, type EditorView } from "prosemirror-view";
 import { isBrowser } from "../../utils/browser";
-import { isNearWhite, toHexColor, validateColorHex } from "../../utils/color";
-import type { TableLayout, NodeAttrMark } from "../types";
+import {
+  cellBackgroundPresets,
+  findMatchingPreset,
+  findPreset,
+  validateColorHex,
+} from "../../utils/color";
+import type { TableFilter, TableLayout, NodeAttrMark } from "../types";
 import { readableColor } from "polished";
 
 export interface TableAttrs {
   layout: TableLayout | null;
+  filters: TableFilter[] | null;
 }
 
 export interface CellAttrs {
@@ -20,10 +26,30 @@ export interface CellAttrs {
 
 const ALLOWED_ALIGNMENTS = new Set(["left", "center", "right"]);
 
+/** Columns narrower than this, in pixels, clamp their cell content. */
+const narrowColumnWidth = 100;
+
+/** The largest colspan or rowspan of a cell. Larger spans make the table map too big to build. */
+const maxCellSpan = 1000;
+
+/**
+ * Returns the value that identifies a stored cell background: the value of a
+ * preset, also when earlier versions stored it as hex, or the color itself.
+ *
+ * @param color the stored color.
+ * @returns the preset value, or the color when it is not a preset.
+ */
+export const cellBackgroundValue = (color: string): string =>
+  findPreset(cellBackgroundPresets, color)?.value ?? color;
+
+/** Whether a stored value is a cell background: a preset or a custom hex color. */
+const isCellBackground = (color: string) =>
+  !!findPreset(cellBackgroundPresets, color) || validateColorHex(color);
+
 /**
  * Validates an alignment attribute value.
  *
- * @param value The value to validate.
+ * @param value the value to validate.
  * @returns true if the value is a safe alignment or null.
  */
 export const isValidCellAlignment = (
@@ -33,13 +59,26 @@ export const isValidCellAlignment = (
   (typeof value === "string" && ALLOWED_ALIGNMENTS.has(value));
 
 /**
+ * Validates a colspan or rowspan attribute value. A cell with any other span
+ * is left out of the table map and cannot be found by position.
+ *
+ * @param value the value to validate.
+ * @returns true if the value is a positive integer no larger than the maximum span.
+ */
+export const isValidCellSpan = (value: unknown): value is number =>
+  typeof value === "number" &&
+  Number.isInteger(value) &&
+  value >= 1 &&
+  value <= maxCellSpan;
+
+/**
  * Validates a table cell's `marks` attribute against the given schema. Checks
  * that the value is an array of well-formed mark objects whose type exists in
  * the schema, and — for `background` marks — that the color is a valid hex
  * value. `null` and `undefined` are both considered valid (the attribute is
  * optional).
  *
- * @param value The value to validate.
+ * @param value the value to validate.
  * @param schema The editor schema, used to check mark types are registered.
  *               Optional — when absent, mark-type registration is not checked.
  * @returns true if the value is a valid marks array, null, or undefined.
@@ -71,7 +110,7 @@ export const isValidCellMarks = (
       return false;
     }
     if (type === "background") {
-      return typeof attrs?.color === "string" && validateColorHex(attrs.color);
+      return typeof attrs?.color === "string" && isCellBackground(attrs.color);
     }
     return true;
   });
@@ -82,14 +121,14 @@ export const isValidCellMarks = (
  * a spreadsheet or word processor, so that it is retained when pasting.
  *
  * @param dom DOM node to read the background from
- * @returns The background in hex notation, or null when there is none worth keeping
+ * @returns The matching preset background, or null when it is not a preset color
  */
 function getCellBackground(dom: HTMLElement): string | null {
   const background = dom.style.backgroundColor;
-  if (!background || isNearWhite(background)) {
+  if (!background) {
     return null;
   }
-  return toHexColor(background);
+  return findMatchingPreset(cellBackgroundPresets, background)?.value ?? null;
 }
 
 /**
@@ -108,13 +147,15 @@ export function getCellAttrs(dom: HTMLElement | string): Attrs {
     widthAttr && /^\d+(,\d+)*$/.test(widthAttr)
       ? widthAttr.split(",").map(Number)
       : null;
-  const colspan = Number(dom.getAttribute("colspan") || 1);
+  const colspanAttr = Number(dom.getAttribute("colspan"));
+  const colspan = isValidCellSpan(colspanAttr) ? colspanAttr : 1;
+  const rowspanAttr = Number(dom.getAttribute("rowspan"));
 
   const bgColor = dom.getAttribute("data-bgcolor") ?? getCellBackground(dom);
 
   return {
     colspan,
-    rowspan: Number(dom.getAttribute("rowspan") || 1),
+    rowspan: isValidCellSpan(rowspanAttr) ? rowspanAttr : 1,
     colwidth: widths && widths.length === colspan ? widths : null,
     alignment:
       dom.style.textAlign === "center"
@@ -123,12 +164,12 @@ export function getCellAttrs(dom: HTMLElement | string): Attrs {
           ? "right"
           : null,
     marks:
-      bgColor && validateColorHex(bgColor)
+      bgColor && isCellBackground(bgColor)
         ? [
             {
               type: "background",
               attrs: {
-                color: bgColor,
+                color: cellBackgroundValue(bgColor),
               },
             },
           ]
@@ -154,6 +195,11 @@ export function setCellAttrs(node: Node): Attrs {
     attrs.style = `text-align: ${node.attrs.alignment};`;
   }
   if (node.attrs.colwidth) {
+    const widths: number[] = node.attrs.colwidth.map(Number);
+    const width = widths.reduce((sum, w) => sum + w, 0);
+    if (widths.every((w) => w > 0) && width < narrowColumnWidth) {
+      attrs["data-narrow"] = "true";
+    }
     if (isBrowser) {
       attrs["data-colwidth"] = node.attrs.colwidth.map(Number).join(",");
     } else {
@@ -167,14 +213,20 @@ export function setCellAttrs(node: Node): Attrs {
       (mark: NodeAttrMark) =>
         mark?.type === "background" &&
         typeof mark.attrs?.color === "string" &&
-        validateColorHex(mark.attrs.color)
+        isCellBackground(mark.attrs.color)
     );
     if (backgroundMark) {
       const color = backgroundMark.attrs!.color as string;
-      attrs["data-bgcolor"] = color;
+      const preset = findPreset(cellBackgroundPresets, color);
+      attrs["data-bgcolor"] = preset?.value ?? color;
+
+      // Presets suit the theme text color, so they reset one that is inherited
+      // from a containing cell. Other colors pick a readable one.
       attrs.style =
         ((attrs.style as string) ?? "") +
-        `--cell-bg-color: ${color}; --cell-text-color: ${readableColor(color)};`;
+        (preset
+          ? `--cell-bg-color: var(${preset.variable}, ${preset.light}); --cell-text-color: initial;`
+          : `--cell-bg-color: ${color}; --cell-text-color: ${readableColor(color)};`);
     }
   }
 
@@ -355,6 +407,24 @@ export function getColumnSizes(node: Node | null, colspan: number): number[] {
     return colwidth;
   }
   return Array.from({ length: colspan }, () => 1);
+}
+
+/**
+ * Create a widget decoration at the start of a table cell, such as a grip or
+ * an insert button. The widget is placed before the cell content, so
+ * ProseMirror does not mistake it for the first block of the cell.
+ *
+ * @param cellPos The position of the cell.
+ * @param toDOM The function or element that renders the widget.
+ * @param spec The widget options.
+ * @returns The widget decoration.
+ */
+export function cellWidget(
+  cellPos: number,
+  toDOM: Parameters<typeof Decoration.widget>[1],
+  spec?: Parameters<typeof Decoration.widget>[2]
+): Decoration {
+  return Decoration.widget(cellPos + 1, toDOM, { ...spec, side: -1 });
 }
 
 const spanTrackers = new WeakMap<globalThis.Node, () => void>();

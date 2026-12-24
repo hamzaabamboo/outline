@@ -101,7 +101,7 @@ function DataLoader({ match, children }: Props) {
   const missingPolicy = !can || Object.keys(can).length === 0;
   const isJustCreated = React.useMemo(
     () => !!document?.isJustCreated,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
     [document?.id]
   );
 
@@ -211,7 +211,7 @@ function DataLoader({ match, children }: Props) {
         }
       );
 
-      return newDocument.url;
+      return newDocument.path;
     },
     [document, documents]
   );
@@ -230,14 +230,18 @@ function DataLoader({ match, children }: Props) {
       // If we're attempting to update an archived, deleted, or otherwise
       // uneditable document then forward to the canonical read url.
       if (!missingPolicy && !can.update && isEditRoute) {
-        history.push(document.url);
+        history.push(document.path);
         return;
       }
 
       // Prevents unauthorized request to load share information for the document
       // when viewing a public share link
       if (can.read && !document.isDeleted && !revisionId) {
-        if (team.commentingEnabled && !isJustCreated) {
+        // A duplicate can be created with copies of the original's comments.
+        if (
+          team.commentingEnabled &&
+          (!isJustCreated || document.sourceMetadata?.originalDocumentId)
+        ) {
           void comments.fetchAll({
             documentId: document.id,
             limit: 100,

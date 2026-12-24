@@ -16,13 +16,51 @@ import useCurrentUser from "~/hooks/useCurrentUser";
 import useStores from "~/hooks/useStores";
 
 type Props = {
+  /** The collection to export, if omitted the workspace is exported. */
   collection?: Collection;
+  /** A preselected format, if provided the format selector is hidden. */
+  format?: FileOperationFormat;
   onSubmit: () => void;
 };
 
-export const ExportDialog = observer(({ collection, onSubmit }: Props) => {
+/** The file formats available for export. */
+export const exportFormats: FileFormat<FileOperationFormat>[] = [
+  {
+    title: "Markdown",
+    extension: ".markdown.zip",
+    value: FileOperationFormat.MarkdownZip,
+    icon: <MarkdownIcon />,
+  },
+  {
+    title: "Open Knowledge Format",
+    extension: ".okf.zip",
+    value: FileOperationFormat.OKFZip,
+    icon: <GlobeIcon />,
+  },
+  {
+    title: "HTML",
+    extension: ".html.zip",
+    value: FileOperationFormat.HTMLZip,
+    icon: <CodeIcon />,
+  },
+  {
+    title: "TextBundle",
+    extension: ".textbundle.zip",
+    value: FileOperationFormat.TextBundleZip,
+    icon: <ArchiveIcon />,
+  },
+  {
+    title: "JSON",
+    extension: ".json.zip",
+    value: FileOperationFormat.JSON,
+    icon: <OutlineIcon />,
+  },
+];
+
+export const ExportDialog = observer((props: Props) => {
+  const { collection, onSubmit } = props;
   const [format, setFormat] = React.useState<FileOperationFormat>(
-    FileOperationFormat.MarkdownZip
+    props.format ?? FileOperationFormat.MarkdownZip
   );
   const [includeAttachments, setIncludeAttachments] =
     React.useState<boolean>(true);
@@ -65,54 +103,25 @@ export const ExportDialog = observer(({ collection, onSubmit }: Props) => {
     onSubmit();
   };
 
-  const formats: FileFormat<FileOperationFormat>[] = [
-    {
-      title: "Markdown",
-      extension: ".markdown.zip",
-      value: FileOperationFormat.MarkdownZip,
-      icon: <MarkdownIcon />,
-    },
-    {
-      title: "Open Knowledge Format",
-      extension: ".okf.zip",
-      value: FileOperationFormat.OKFZip,
-      icon: <GlobeIcon />,
-    },
-    {
-      title: "HTML",
-      extension: ".html.zip",
-      value: FileOperationFormat.HTMLZip,
-      icon: <CodeIcon />,
-    },
-    {
-      title: "TextBundle",
-      extension: ".textbundle.zip",
-      value: FileOperationFormat.TextBundleZip,
-      icon: <ArchiveIcon />,
-    },
-    {
-      title: "JSON",
-      extension: ".json.zip",
-      value: FileOperationFormat.JSON,
-      icon: <OutlineIcon />,
-    },
-  ];
-
   return (
     <ConfirmationDialog onSubmit={handleSubmit} submitText={t("Export")}>
       {collection && (
         <Text as="p">
           {t("Exporting the collection may take some time.")}{" "}
           {user.subscribedToEventType(NotificationEventType.ExportCompleted) &&
-            t("You will receive an email when it's complete.")}
+            t("You will receive an email when it’s complete.")}
         </Text>
       )}
-      <FileFormatSelector
-        formats={formats}
-        value={format}
-        onChange={setFormat}
-      />
-      <HR />
+      {!props.format && (
+        <>
+          <FileFormatSelector
+            formats={exportFormats}
+            value={format}
+            onChange={setFormat}
+          />
+          <HR />
+        </>
+      )}
       <Flex gap={12} column>
         <Option>
           <input
@@ -126,7 +135,7 @@ export const ExportDialog = observer(({ collection, onSubmit }: Props) => {
               {t("Include attachments")}
             </Text>
             <Text size="small" type="secondary">
-              {t("Including uploaded images and files in the exported data")}.
+              {t("Include uploaded images and files in the exported data")}.
             </Text>
           </div>
         </Option>
@@ -144,7 +153,7 @@ export const ExportDialog = observer(({ collection, onSubmit }: Props) => {
               </Text>
               <Text size="small" type="secondary">
                 {t(
-                  "As an admin you can export collections you are not currently a member of"
+                  "As an admin, you can export collections you are not currently a member of"
                 )}
                 .
               </Text>

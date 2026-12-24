@@ -6,7 +6,7 @@ import {
   mergeCells,
   selectedRect,
 } from "prosemirror-tables";
-import { getCellSpan } from "../lib/table";
+import { cellBackgroundValue, getCellSpan } from "../lib/table";
 import { findParentNodeClosestToPos } from "./findParentNode";
 import { ColumnSelection } from "../selection/ColumnSelection";
 import { RowSelection } from "../selection/RowSelection";
@@ -14,6 +14,16 @@ import type { EditorView } from "prosemirror-view";
 import type { NodeAttrMark, NodeAttrMarkName } from "../types";
 import type { Node } from "prosemirror-model";
 import type { Selection } from "prosemirror-state";
+
+/**
+ * Whether a node is part of a table: the table, a row or a cell.
+ *
+ * @param node the node.
+ * @returns true if the node has a table role.
+ */
+export function hasTableRole(node: Node): boolean {
+  return !!node.type.spec.tableRole;
+}
 
 /**
  * Checks if the current selection is a column selection.
@@ -74,41 +84,6 @@ export function getRowIndex(state: EditorState): number | undefined {
 }
 
 /**
- * Get the actual row index in the table map for a given visual row index
- * when merged cells are present.
- *
- * @param visualRowIndex The visual row index (0-based)
- * @param state The editor state
- * @returns The actual row index in the table map, or -1 if not found
- */
-export function getRowIndexInMap(
-  visualRowIndex: number,
-  state: EditorState
-): number {
-  if (!isInTable(state)) {
-    return -1;
-  }
-  const rect = selectedRect(state);
-  const cells = getCellsInColumn(0)(state);
-
-  if (visualRowIndex >= 0 && visualRowIndex < cells.length) {
-    const cellPos = cells[visualRowIndex] - rect.tableStart;
-
-    // Find the row index in the table map for this cell position
-    for (let row = 0; row < rect.map.height; row++) {
-      const rowStart = row * rect.map.width;
-      for (let col = 0; col < rect.map.width; col++) {
-        if (rect.map.map[rowStart + col] === cellPos) {
-          return row;
-        }
-      }
-    }
-  }
-
-  return -1;
-}
-
-/**
  * Get the actual row positions in the table map, accounting for merged cells.
  *
  * Iterates through each visual row and returns the position of the first unique cell in that row.
@@ -142,37 +117,6 @@ export function getRowsInTable(state: EditorState): number[] {
   return rows;
 }
 
-/**
- * Get the actual column positions in the table map, accounting for merged cells.
- *
- * @param state The editor state
- * @returns Array of cell positions representing the first unique cell in each column
- */
-export function getColumnsInTable(state: EditorState): number[] {
-  if (!isInTable(state)) {
-    return [];
-  }
-
-  const rect = selectedRect(state);
-  const columns: number[] = [];
-  const seenCells = new Set<number>();
-
-  for (let col = 0; col < rect.map.width; col++) {
-    // Find the topmost cell in this column
-    for (let row = 0; row < rect.map.height; row++) {
-      const cellPos =
-        rect.tableStart + rect.map.map[row * rect.map.width + col];
-      if (!seenCells.has(cellPos)) {
-        columns.push(cellPos);
-        seenCells.add(cellPos);
-        break; // Only add the first unique cell per column
-      }
-    }
-  }
-
-  return columns;
-}
-
 export function getCellsInColumn(index: number) {
   return (state: EditorState): number[] => {
     if (!isInTable(state)) {
@@ -199,6 +143,13 @@ export function getCellsInColumn(index: number) {
   };
 }
 
+/**
+ * Get the positions of the cells in a row, one entry per column. A merged cell
+ * is repeated for every column it spans, so callers can index by column.
+ *
+ * @param index The row index.
+ * @returns A function that returns the cell positions for the given state.
+ */
 export function getCellsInRow(index: number) {
   return (state: EditorState): number[] => {
     if (!isInTable(state)) {
@@ -208,17 +159,8 @@ export function getCellsInRow(index: number) {
     const rect = selectedRect(state);
     const cells = [];
 
-    let previous;
     for (let i = 0; i < rect.map.width; i += 1) {
-      const cell = rect.tableStart + rect.map.map[index * rect.map.width + i];
-      cells.push(cell);
-
-      // Ensure we don't add the same cell multiple times, this can happen
-      // if the row is selected and the table column has merged cells.
-      if (previous === cell) {
-        continue;
-      }
-      previous = cell;
+      cells.push(rect.tableStart + rect.map.map[index * rect.map.width + i]);
     }
 
     return cells;
@@ -705,7 +647,7 @@ export const hasNodeAttrMarkCellSelection = (
  * Returns the set of background colors applied to selected cells.
  *
  * @param selection - The current selection.
- * @returns A set of color strings from background marks on selected cells.
+ * @returns A set of preset values and custom hex colors from background marks on selected cells.
  */
 export function getColorSetForSelectedCells(selection: Selection): Set<string> {
   const colors = new Set<string>();
@@ -718,60 +660,30 @@ export function getColorSetForSelectedCells(selection: Selection): Set<string> {
       (mark: NodeAttrMark) => mark.type === "background"
     );
     if (backgroundMark && backgroundMark.attrs.color) {
-      colors.add(backgroundMark.attrs.color);
+      colors.add(cellBackgroundValue(backgroundMark.attrs.color));
     }
   });
   return colors;
 }
 
 /**
- * Get all unique background colors used in table cells across the entire document.
- *
- * @param state The editor state.
- * @returns An array of unique hex color strings used for table cell backgrounds in the document.
- */
-export function getDocumentTableBackgroundColors(state: EditorState): string[] {
-  const colors = new Set<string>();
-
-  state.doc.descendants((node) => {
-    if (node.type.name === "td" || node.type.name === "th") {
-      const backgroundMark = (node.attrs.marks ?? []).find(
-        (mark: NodeAttrMark) => mark.type === "background"
-      );
-      if (backgroundMark && backgroundMark.attrs.color) {
-        colors.add(backgroundMark.attrs.color);
-      }
-    }
-  });
-
-  return Array.from(colors);
-}
-
-/**
- * Returns true if any cell in the selection has a mark of the given type
- * with matching attributes.
+ * Returns true if every cell in the selection has the given background.
  *
  * @param selection The CellSelection to check.
- * @param type The mark type to look for.
- * @param attrs The attributes to match against.
- * @returns True if any cell has the mark with matching attributes.
+ * @param value The preset value or custom hex color to look for.
+ * @returns True if every cell has the background.
  */
-export const hasNodeAttrMarkWithAttrsCellSelection = (
+export const hasCellSelectionBackground = (
   selection: CellSelection,
-  type: NodeAttrMarkName,
-  attrs: Record<string, unknown>
+  value: string
 ) => {
-  let attrsMatch = true;
+  let matches = true;
   selection.forEachCell((cell) => {
-    const cellMark = getCellAttrMark(cell, type);
-    attrsMatch &&=
-      !!cellMark &&
-      Object.entries(attrs).every(
-        ([key, value]) => (cellMark.attrs ?? {})[key] === value
-      );
+    const color = getCellAttrMark(cell, "background")?.attrs?.color;
+    matches &&= !!color && cellBackgroundValue(color) === value;
   });
 
-  return attrsMatch;
+  return matches;
 };
 
 /**

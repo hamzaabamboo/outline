@@ -1,4 +1,4 @@
-import * as Collapsible from "@radix-ui/react-collapsible";
+import * as Collapsible from "radix-ui/collapsible";
 import { filter, includes, isEqual } from "es-toolkit/compat";
 import { DisclosureIcon } from "outline-icons";
 import { useEffect, useRef } from "react";
@@ -15,6 +15,7 @@ import useCurrentTeam from "~/hooks/useCurrentTeam";
 import useMobile from "~/hooks/useMobile";
 import isCloudHosted from "~/utils/isCloudHosted";
 import Flex from "@shared/components/Flex";
+import { stopPropagation } from "~/utils/events";
 
 const WEBHOOK_EVENTS = {
   attachments: [
@@ -220,7 +221,7 @@ function WebhookSubscriptionForm({ handleSubmit, webhookSubscription }: Props) {
           autoFocus={!webhookSubscription}
           flex
           label={t("Name")}
-          placeholder={t("A memorable identifer")}
+          placeholder={t("A memorable identifier")}
           {...register("name", {
             required: true,
           })}
@@ -235,7 +236,7 @@ function WebhookSubscriptionForm({ handleSubmit, webhookSubscription }: Props) {
           error={
             showInsecureUrlWarning
               ? t(
-                  "Webhook delivery over http is insecure, use https if possible"
+                  "Webhook delivery over http is insecure – use https if possible"
                 )
               : undefined
           }
@@ -256,7 +257,7 @@ function WebhookSubscriptionForm({ handleSubmit, webhookSubscription }: Props) {
       <Text as="p" type="secondary">
         <Trans>
           Subscribe to all events, groups, or individual events. We recommend
-          only subscribing to the minimum amount of events that your application
+          only subscribing to the minimum number of events that your application
           needs to function.
         </Trans>
       </Text>
@@ -285,7 +286,7 @@ function WebhookSubscriptionForm({ handleSubmit, webhookSubscription }: Props) {
                           type="checkbox"
                           defaultValue={group}
                           {...registerProps}
-                          onClick={(e) => e.stopPropagation()}
+                          onClick={stopPropagation}
                           ref={(el) => {
                             groupCheckboxRefs.current[group] = el;
                             registerRef(el);

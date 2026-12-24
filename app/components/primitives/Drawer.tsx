@@ -1,4 +1,4 @@
-import * as VisuallyHidden from "@radix-ui/react-visually-hidden";
+import * as VisuallyHidden from "radix-ui/visually-hidden";
 import * as React from "react";
 import styled from "styled-components";
 import { Drawer as DrawerPrimitive } from "vaul";
@@ -26,7 +26,7 @@ function DrawerContent(
     ref?: React.Ref<React.ComponentRef<typeof DrawerPrimitive.Content>>;
   }
 ) {
-  const { ref, children, ...rest } = props;
+  const { ref, children, onCloseAutoFocus, ...rest } = props;
   const [measureRef, bounds] = useMeasure();
 
   return (
@@ -34,7 +34,11 @@ function DrawerContent(
       <DrawerPrimitive.Overlay asChild>
         <Overlay />
       </DrawerPrimitive.Overlay>
-      <DrawerPrimitive.Content ref={ref} asChild>
+      <DrawerPrimitive.Content
+        ref={ref}
+        asChild
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <StyledContent
           animate={
             bounds.height
@@ -100,11 +104,17 @@ const StyledContent = styled(m.div)`
   ${borderRadius(8)}
 
   background: ${s("menuBackground")};
+
+  @media print {
+    display: none;
+  }
 `;
 
 const StyledInnerContent = styled(Flex)`
   padding: 6px;
-  padding-bottom: calc(6px + var(--sab, 0px));
+
+  /* The safe area inset is zero unless the viewport uses viewport-fit=cover. */
+  padding-bottom: max(24px, calc(6px + var(--sab, 0px)));
   height: 100%;
 `;
 

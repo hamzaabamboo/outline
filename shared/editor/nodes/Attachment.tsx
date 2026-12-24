@@ -9,9 +9,11 @@ import type { Command } from "prosemirror-state";
 import { NodeSelection } from "prosemirror-state";
 import { Trans } from "react-i18next";
 import type { Primitive } from "utility-types";
+import { isTouchDevice } from "../../utils/browser";
 import { bytesToHumanReadable, getEventFiles } from "../../utils/files";
 import { sanitizeUrl } from "../../utils/urls";
 import insertFiles from "../commands/insertFiles";
+import { toggleAspectRatioLock } from "../commands/toggleAspectRatioLock";
 import toggleWrap from "../commands/toggleWrap";
 import FileExtension from "../components/FileExtension";
 import Widget from "../components/Widget";
@@ -54,6 +56,11 @@ export default class Attachment extends Node {
         height: {
           default: null,
         },
+        // Unset means the default for the node type, see isAspectRatioLocked.
+        lockAspectRatio: {
+          default: null,
+          validate: "boolean|null",
+        },
         contentType: {
           default: null,
           validate: "string|null",
@@ -68,7 +75,7 @@ export default class Attachment extends Node {
           tag: "a.attachment",
           getAttrs: (dom: HTMLAnchorElement) => ({
             id: dom.id,
-            title: dom.innerText,
+            title: dom.textContent ?? "",
             href: dom.getAttribute("href"),
             size: parseInt(dom.dataset.size || "0", 10),
           }),
@@ -93,14 +100,25 @@ export default class Attachment extends Node {
     ({ getPos }: ComponentProps) =>
     () => {
       const { view } = this.editor;
-      const $pos = view.state.doc.resolve(getPos());
+      const pos = getPos();
+      if (pos === undefined) {
+        return;
+      }
+
+      const $pos = view.state.doc.resolve(pos);
       const transaction = view.state.tr.setSelection(new NodeSelection($pos));
       view.dispatch(transaction);
     };
 
   handleChangeSize =
-    ({ node, getPos }: { node: ProsemirrorNode; getPos: () => number }) =>
-    ({ width }: { width: number; height?: number }) => {
+    ({
+      node,
+      getPos,
+    }: {
+      node: ProsemirrorNode;
+      getPos: () => number | undefined;
+    }) =>
+    ({ width, height }: { width: number; height?: number }) => {
       if (!node.attrs.preview) {
         return;
       }
@@ -109,8 +127,12 @@ export default class Attachment extends Node {
       const { doc, tr } = view.state;
 
       const pos = getPos();
+      if (pos === undefined) {
+        return;
+      }
+
       const $pos = doc.resolve(pos);
-      const dimensions = resolvePDFDimensions(width);
+      const dimensions = resolvePDFDimensions(width, height);
 
       view.dispatch(tr.setSelection(new NodeSelection($pos)));
       commands["resizeAttachment"](dimensions);
@@ -119,15 +141,20 @@ export default class Attachment extends Node {
   component = (props: ComponentProps) => {
     const { embedsDisabled } = this.editor.props;
     const { isSelected, isEditable, node } = props;
-    const context = node.attrs.href ? (
-      bytesToHumanReadable(node.attrs.size || "0")
-    ) : (
-      <>
-        <Trans>Uploading</Trans>…
-      </>
-    );
+    const context =
+      node.attrs.href || node.attrs.size ? (
+        bytesToHumanReadable(node.attrs.size || "0")
+      ) : (
+        <>
+          <Trans>Uploading</Trans>…
+        </>
+      );
 
-    return node.attrs.preview && !embedsDisabled && isPDFAttachment(node) ? (
+    // Mobile browsers do not render inline PDFs fully, so link to the native viewer.
+    return node.attrs.preview &&
+      !embedsDisabled &&
+      !isTouchDevice() &&
+      isPDFAttachment(node) ? (
       <PdfViewer
         icon={<FileExtension title={node.attrs.title} />}
         title={node.attrs.title}
@@ -172,13 +199,8 @@ export default class Attachment extends Node {
         }
         const { view } = this.editor;
         const { node } = state.selection;
-        const {
-          uploadFile,
-          onFileUploadStart,
-          onFileUploadStop,
-          onFileUploadProgress,
-          onNotice,
-        } = this.editor.props;
+        const { uploadFile, onFileUploadStart, onFileUploadStop, onNotice } =
+          this.editor.props;
 
         if (!uploadFile) {
           throw new Error("uploadFile prop is required to replace attachments");
@@ -204,7 +226,6 @@ export default class Attachment extends Node {
             uploadFile,
             onFileUploadStart,
             onFileUploadStop,
-            onFileUploadProgress,
             onNotice,
             replaceExisting: true,
             attrs: {
@@ -258,6 +279,10 @@ export default class Attachment extends Node {
         dispatch?.(transaction.setSelection(new NodeSelection($pos)));
         return true;
       },
+      toggleAttachmentAspectRatioLock: (): Command => (state, dispatch) =>
+        state.selection instanceof NodeSelection &&
+        !!state.selection.node.attrs.preview &&
+        toggleAspectRatioLock(type)(state, dispatch),
       resizeAttachment:
         ({ width, height }: { width: number; height?: number }): Command =>
         (state, dispatch) => {
@@ -287,11 +312,10 @@ export default class Attachment extends Node {
   }
 
   toMarkdown(state: MarkdownSerializerState, node: ProsemirrorNode) {
-    state.ensureNewLine();
-    state.write(
-      `[${node.attrs.title} ${node.attrs.size}](${node.attrs.href})\n\n`
-    );
-    state.ensureNewLine();
+    // Separate writes, so that a list or quote delimiter also prefixes the opener.
+    state.write("\n");
+    state.write(`[${node.attrs.title} ${node.attrs.size}](${node.attrs.href})`);
+    state.closeBlock(node);
   }
 
   parseMarkdown() {

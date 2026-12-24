@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import util from "node:util";
-import type { Context, Next } from "koa";
+import Router from "@koa/router";
+import type { Next } from "koa";
 import { escape } from "es-toolkit/compat";
+import { isbot } from "isbot";
 import { Sequelize } from "sequelize";
 import isUUID from "validator/lib/isUUID";
 import {
@@ -14,20 +16,48 @@ import { unicodeCLDRtoISO639 } from "@shared/utils/date";
 import { attachmentRedirectRegex } from "@shared/utils/ProsemirrorHelper";
 import { Hour } from "@shared/utils/time";
 import env from "@server/env";
-import { allowScriptSrc } from "@server/middlewares/csp";
+import { allowFraming, allowScriptSrc } from "@server/middlewares/csp";
 import { Attachment, Integration } from "@server/models";
-import FileStorage from "@server/storage/files";
+import type { Collection, Document } from "@server/models";
 import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
 import IntegrationHelper from "@server/models/helpers/IntegrationHelper";
+import { TextHelper } from "@server/models/helpers/TextHelper";
 import presentEnv from "@server/presenters/env";
+import { CacheHelper } from "@server/utils/CacheHelper";
 import { getTeamFromContext } from "@server/utils/passport";
 import prefetchTags from "@server/utils/prefetchTags";
 import readManifestFile from "@server/utils/readManifestFile";
+import { RedisPrefixHelper } from "@server/utils/RedisPrefixHelper";
+import { isInvalidAppPath } from "@server/utils/url";
 import { loadPublicShare } from "@server/commands/shareLoader";
 import parseImages from "@server/utils/parseImages";
+import FileStorage from "@server/storage/files";
+import {
+  getWorkspaceRedirectUrl,
+  getWorkspaceRenderOptions,
+} from "./workspace";
+import type { AppRouterContext } from "@server/types";
+
+/** Options used to render the app shell. */
+export interface AppRenderOptions {
+  title?: string;
+  description?: string;
+  content?: string;
+  canonical?: string;
+  shortcutIcon?: string;
+  image?: string;
+  largeImage?: boolean;
+  siteName?: string;
+  rootShareId?: string;
+  isShare?: boolean;
+  markdownUrl?: string;
+  analytics?: Integration<IntegrationType.Analytics>[];
+  allowIndexing?: boolean;
+}
 
 const readFile = util.promisify(fs.readFile);
 const entry = "app/index.tsx";
+const viteHost = env.URL.replace(`:${env.PORT}`, `:${env.vitePort}`);
 
 const OG_IMAGE_EXPIRY_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
@@ -55,8 +85,6 @@ async function getSignedOgImageUrl(
   return FileStorage.getSignedUrl(attachment.key, OG_IMAGE_EXPIRY_SECONDS);
 }
 
-const viteHost = env.URL.replace(`:${env.PORT}`, ":3001");
-
 let indexHtmlCache: Buffer | undefined;
 
 /**
@@ -82,6 +110,68 @@ function formatChildDocumentsAsMarkdown(
   return `\n\n---\n\n**Documents**\n\n${lines.join("\n")}`;
 }
 
+/**
+ * Renders the server-side HTML of a shared document or collection. The HTML is
+ * cached for each version of the model, and attachment urls are signed on each
+ * request.
+ *
+ * @param model The shared document or collection.
+ * @returns The HTML string, or undefined if it could not be rendered.
+ */
+async function renderShareContent(
+  model: Document | Collection
+): Promise<string | undefined> {
+  const html = await CacheHelper.getDataOrSet<string>(
+    RedisPrefixHelper.getShareContentKey(model.id, model.updatedAt),
+    () => DocumentHelper.toStaticHTML(model),
+    Hour.seconds
+  );
+  if (!html) {
+    return undefined;
+  }
+  return TextHelper.attachmentsToSignedUrls(html, model.teamId, Hour.seconds);
+}
+
+/**
+ * Builds Open Graph and Twitter card meta tags for link unfurls.
+ *
+ * @param tags The values to include, empty values are omitted.
+ * @returns HTML meta tags.
+ */
+function socialMetaTags(tags: {
+  title: string;
+  description: string;
+  url: string;
+  siteName: string;
+  image?: string;
+  largeImage?: boolean;
+}): string {
+  const properties: [string, string, string | undefined][] = [
+    ["property", "og:type", "article"],
+    ["property", "og:site_name", tags.siteName],
+    ["property", "og:title", tags.title],
+    ["property", "og:description", tags.description],
+    ["property", "og:url", tags.url],
+    ["property", "og:image", tags.image],
+    [
+      "name",
+      "twitter:card",
+      tags.largeImage ? "summary_large_image" : "summary",
+    ],
+    ["name", "twitter:title", tags.title],
+    ["name", "twitter:description", tags.description],
+    ["name", "twitter:image", tags.image],
+  ];
+
+  return properties
+    .filter(([, , content]) => content)
+    .map(
+      ([attribute, key, content]) =>
+        `<meta ${attribute}="${key}" content="${escape(content)}" />`
+    )
+    .join("\n    ");
+}
+
 const readIndexFile = async (): Promise<Buffer> => {
   if (env.isProduction || env.isTest) {
     if (indexHtmlCache) {
@@ -105,29 +195,18 @@ const readIndexFile = async (): Promise<Buffer> => {
 };
 
 export const renderApp = async (
-  ctx: Context,
+  ctx: AppRouterContext,
   next: Next,
-  options: {
-    title?: string;
-    description?: string;
-    content?: string;
-    canonical?: string;
-    shortcutIcon?: string;
-    ogImage?: string;
-    rootShareId?: string;
-    isShare?: boolean;
-    markdownUrl?: string;
-    analytics?: Integration<IntegrationType.Analytics>[];
-    allowIndexing?: boolean;
-  } = {}
+  options: AppRenderOptions = {}
 ) => {
   const {
     title = env.APP_NAME,
-    description = "A modern team knowledge base for your internal documentation, product specs, support answers, meeting notes, onboarding, &amp; more…",
+    description = "A modern team knowledge base for your internal documentation, product specs, support answers, meeting notes, onboarding, & more…",
     canonical = "",
+    siteName = env.APP_NAME,
     content = "",
     shortcutIcon = `${env.CDN_URL || ""}/images/favicon-32.png`,
-    allowIndexing = true,
+    allowIndexing = false,
   } = options;
 
   if (ctx.request.path === "/realtime/") {
@@ -182,15 +261,15 @@ export const renderApp = async (
     `;
 
   if (options.isShare) {
+    headTags += socialMetaTags({
+      title,
+      description,
+      url: canonical,
+      siteName,
+      image: options.image,
+      largeImage: options.largeImage,
+    });
     headTags += `
-    <meta property="og:title" content="${escape(title)}" />
-    <meta property="og:description" content="${escape(description)}" />
-    <meta property="og:type" content="article" />
-    ${options.ogImage ? `<meta property="og:image" content="${escape(options.ogImage)}" />` : ""}
-    <meta name="twitter:card" content="${options.ogImage ? "summary_large_image" : "summary"}" />
-    <meta name="twitter:title" content="${escape(title)}" />
-    <meta name="twitter:description" content="${escape(description)}" />
-    ${options.ogImage ? `<meta name="twitter:image" content="${escape(options.ogImage)}" />` : ""}
     <link rel="sitemap" type="application/xml" href="/api/shares.sitemap?id=${escape(options.rootShareId || shareId)}">
     `;
   } else {
@@ -237,21 +316,22 @@ export const renderApp = async (
   ctx.response.set("Cache-Control", "no-cache, must-revalidate");
   ctx.response.set("Expires", "-1");
 
+  // Replacer functions prevent "$" sequences in user content being expanded.
   ctx.body = page
     .toString()
-    .replace(/\{env\}/g, environment)
+    .replace(/\{env\}/g, () => environment)
     .replace(/\{lang\}/g, unicodeCLDRtoISO639(env.DEFAULT_LANGUAGE))
-    .replace(/\{title\}/g, escape(title))
-    .replace(/\{description\}/g, escape(description))
-    .replace(/\{content\}/g, content)
+    .replace(/\{title\}/g, () => escape(title))
+    .replace(/\{description\}/g, () => escape(description))
+    .replace(/\{content\}/g, () => content)
     .replace(/\{cdn-url\}/g, env.CDN_URL || "")
-    .replace(/\{head-tags\}/g, headTags)
+    .replace(/\{head-tags\}/g, () => headTags)
     .replace(/\{slack-app-id\}/g, env.public.SLACK_APP_ID || "")
     .replace(/\{script-tags\}/g, scriptTags)
-    .replace(/\{csp-nonce\}/g, ctx.state.cspNonce);
+    .replace(/\{csp-nonce\}/g, ctx.state.cspNonce ?? "");
 };
 
-export const renderShare = async (ctx: Context, next: Next) => {
+export const renderShare = async (ctx: AppRouterContext, next: Next) => {
   const rootShareId = ctx.state?.rootShare?.id;
   const shareId = rootShareId ?? ctx.params.shareId;
   const collectionSlug = ctx.params.collectionSlug;
@@ -263,6 +343,7 @@ export const renderShare = async (ctx: Context, next: Next) => {
   // Find the share record if published so that the document title can be returned
   // in the server-rendered HTML. This allows it to appear in unfurls more reliably.
   let share, collection, document, team;
+  const isBot = isbot(ctx.get("user-agent"));
   let analytics: Integration<IntegrationType.Analytics>[] = [];
 
   let sharedTree;
@@ -287,21 +368,20 @@ export const renderShare = async (ctx: Context, next: Next) => {
       return;
     }
 
-    analytics = await Integration.findAnalyticsIntegrationsForTeam(
-      share.teamId
-    );
-
-    if (share && !ctx.userAgent.isBot) {
-      await share.update(
-        {
-          lastAccessedAt: new Date(),
-          views: Sequelize.literal("views + 1"),
-        },
-        {
-          hooks: false,
-        }
-      );
-    }
+    [analytics] = await Promise.all([
+      Integration.findAnalyticsIntegrationsForTeam(share.teamId),
+      share && !isBot
+        ? share.update(
+            {
+              lastAccessedAt: new Date(),
+              views: Sequelize.literal("views + 1"),
+            },
+            {
+              hooks: false,
+            }
+          )
+        : undefined,
+    ]);
   } catch (_err) {
     // If the share or document does not exist, return a 404.
     ctx.status = 404;
@@ -330,15 +410,18 @@ export const renderShare = async (ctx: Context, next: Next) => {
     let markdown = await DocumentHelper.toMarkdown(document || collection!, {
       includeTitle: true,
       signedUrls: 86400, // 24 hours
-      teamId: team?.id,
+      teamId: share?.teamId,
       commonMark: true,
     });
 
     // Append child documents list if the share includes them
     if (share?.includeChildDocuments && sharedTree) {
-      const node = document
-        ? (collection?.getDocumentTree(document.id) ?? sharedTree)
-        : sharedTree;
+      const [documentNode] = document
+        ? ((await collection?.structureFor(null, {
+            documentId: document.id,
+          })) ?? [])
+        : [];
+      const node = documentNode ?? sharedTree;
 
       if (node?.children?.length) {
         markdown += formatChildDocumentsAsMarkdown(
@@ -359,7 +442,7 @@ export const renderShare = async (ctx: Context, next: Next) => {
   const preventEmbedding =
     team?.getPreference(TeamPreference.PreventDocumentEmbedding) ?? false;
   if (!preventEmbedding) {
-    ctx.remove("X-Frame-Options");
+    allowFraming(ctx);
   }
 
   const publicBranding =
@@ -373,43 +456,42 @@ export const renderShare = async (ctx: Context, next: Next) => {
         ? team.name
         : undefined;
 
-  const content =
-    document || collection
-      ? await DocumentHelper.toHTML(document || collection!, {
-          includeStyles: false,
-          includeHead: false,
-          includeTitle: true,
-          signedUrls: Hour.seconds,
-        })
+  const avatarUrl =
+    publicBranding && team?.avatarUrl
+      ? ((await team.publicAvatarUrl()) ?? undefined)
       : undefined;
 
-  const canonicalUrl =
-    share && share.canonicalUrl !== ctx.request.origin + ctx.request.url
-      ? `${share.canonicalUrl}${
-          documentSlug && document
-            ? document.path
-            : collectionSlug && collection
-              ? collection.path
-              : ""
-        }`
-      : undefined;
+  // Only bots read the server-rendered content, so skip the render for others.
+  const model = document || collection;
+  const content = model && isBot ? await renderShareContent(model) : undefined;
+
+  const canonicalUrl = share
+    ? `${share.canonicalUrl}${
+        documentSlug && document
+          ? document.path
+          : collectionSlug && collection
+            ? collection.path
+            : ""
+      }`
+    : undefined;
 
   const firstImageSrc = document?.text
     ? parseImages(document.text)[0]?.src
     : undefined;
   const ogImage = await getSignedOgImageUrl(firstImageSrc, share?.teamId);
+  const shareImage = ogImage ?? avatarUrl;
 
+  // Inject share information in SSR HTML
   return renderApp(ctx, next, {
     title,
     description:
       document?.getSummary() ||
       (publicBranding && team?.description ? team.description : undefined),
     content,
-    shortcutIcon:
-      publicBranding && team?.avatarUrl
-        ? ((await team.publicAvatarUrl()) ?? undefined)
-        : undefined,
-    ogImage,
+    shortcutIcon: avatarUrl,
+    image: shareImage ? new URL(shareImage, env.URL).toString() : undefined,
+    largeImage: !!ogImage,
+    siteName: publicBranding && team?.name ? team.name : undefined,
     analytics,
     isShare: true,
     rootShareId,
@@ -418,3 +500,23 @@ export const renderShare = async (ctx: Context, next: Next) => {
     markdownUrl: document || collection ? markdownUrl : undefined,
   });
 };
+
+const router = new Router();
+
+router.get("{/*path}", async (ctx, next) => {
+  if (isInvalidAppPath(ctx.path)) {
+    ctx.status = 404;
+    return;
+  }
+
+  const team = await getTeamFromContext(ctx);
+  const redirectUrl = await getWorkspaceRedirectUrl(ctx, team);
+  if (redirectUrl) {
+    ctx.redirect(redirectUrl);
+    return;
+  }
+
+  return renderApp(ctx, next, await getWorkspaceRenderOptions(team));
+});
+
+export default router;

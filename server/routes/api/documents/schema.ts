@@ -1,6 +1,7 @@
 import type formidable from "formidable";
 import { isEmpty } from "es-toolkit/compat";
 import { z } from "zod";
+import { PersonalCollectionId } from "@shared/constants";
 import { createFilterSchema } from "@shared/helpers/FilterHelper";
 import {
   DirectionFilter,
@@ -23,9 +24,13 @@ const documentFilterFields = {
   title: "string",
   templateId: "uuid",
   collectionId: "uuid",
+  createdById: { kind: "uuid", operators: ["eq", "in"] },
   // `userId` maps to the collaboratorIds array column and only supports
   // membership checks.
   userId: { kind: "uuid", operators: ["eq", "in"] },
+  // `ownerIds` maps to the ownerIds array column and only supports membership
+  // checks.
+  ownerIds: { kind: "uuid", operators: ["eq", "in"] },
   documentId: "uuid",
   parentDocumentId: "uuid",
 } as const;
@@ -114,7 +119,7 @@ const BaseSearchSchema = DateFilterSchema.extend({
   /** Min words to be shown in the results snippets */
   snippetMinWords: z.number().prefault(20),
 
-  /** Max words to be accomodated in the results snippets */
+  /** Max words to be accommodated in the results snippets */
   snippetMaxWords: z.number().prefault(30),
 });
 
@@ -216,7 +221,16 @@ export const DocumentsDeletedSchema = BaseSchema.extend({
 export type DocumentsDeletedReq = z.infer<typeof DocumentsDeletedSchema>;
 
 export const DocumentsViewedSchema = BaseSchema.extend({
-  body: DocumentsSortParamsSchema.extend({}),
+  body: z.object({
+    /** Sort by a column of the view record, not the document */
+    sort: z.enum(["updatedAt", "createdAt"]).prefault("updatedAt"),
+
+    /** Specifies the sort order with respect to sort field */
+    direction: z
+      .string()
+      .optional()
+      .transform((val) => (val !== "ASC" ? "DESC" : val)),
+  }),
 });
 
 export type DocumentsViewedReq = z.infer<typeof DocumentsViewedSchema>;
@@ -307,7 +321,7 @@ const filterIncompatibleWithLegacyMessage =
 export const DocumentsSearchSchema = BaseSchema.extend({
   body: BaseSearchSchema.extend({
     /** Query for search */
-    query: z.string().optional(),
+    query: z.string().max(DocumentValidation.maxSearchQueryLength).optional(),
 
     /** Specifies the attributes by which search results will be sorted */
     sort: z.enum(Object.values(SortFilter) as [string, ...string[]]).optional(),
@@ -329,7 +343,10 @@ export type DocumentsSearchReq = z.infer<typeof DocumentsSearchSchema>;
 export const DocumentsSearchTitlesSchema = BaseSchema.extend({
   body: BaseSearchSchema.extend({
     /** Query for search */
-    query: z.string().refine((val) => val.trim() !== ""),
+    query: z
+      .string()
+      .max(DocumentValidation.maxSearchQueryLength)
+      .refine((val) => val.trim() !== ""),
 
     /** Specifies the attributes by which search results will be sorted */
     sort: z.enum(Object.values(SortFilter) as [string, ...string[]]).optional(),
@@ -356,10 +373,14 @@ export const DocumentsDuplicateSchema = BaseSchema.extend({
     title: z.string().optional(),
     /** Whether child documents should also be duplicated */
     recursive: z.boolean().optional(),
+    /** Whether comments should also be duplicated */
+    comments: z.boolean().optional(),
     /** Whether the new document should be published */
     publish: z.boolean().optional(),
-    /** Id of the collection to which the document should be copied */
-    collectionId: z.uuid().optional(),
+    /** Id of the collection to which the document should be copied, or "personal" for the personal collection */
+    collectionId: z
+      .union([z.uuid(), z.literal(PersonalCollectionId)])
+      .optional(),
     /** Id of the parent document to which the document should be copied */
     parentDocumentId: z.uuid().optional(),
   }),
@@ -422,8 +443,10 @@ export const DocumentsUpdateSchema = BaseSchema.extend({
     /** Doc template Id */
     templateId: z.uuid().nullish(),
 
-    /** Doc collection Id */
-    collectionId: z.uuid().nullish(),
+    /** Doc collection Id, or "personal" for the personal collection */
+    collectionId: z
+      .union([z.uuid(), z.literal(PersonalCollectionId)])
+      .nullish(),
 
     /** If set, the update is rejected when the doc revision does not match */
     lastRevision: z.number().int().nonnegative().optional(),
@@ -440,8 +463,8 @@ export const DocumentsUpdateSchema = BaseSchema.extend({
     /** @deprecated Version of the API to be used, remove in a few releases */
     apiVersion: z.number().optional(),
 
-    /** Whether the editing session is complete */
-    done: z.boolean().optional(),
+    /** IDs of the users that own the doc */
+    ownerIds: z.array(z.uuid()).max(DocumentValidation.maxOwners).optional(),
   }),
 })
   .refine(
@@ -484,8 +507,10 @@ export type DocumentsUpdateReq = z.infer<typeof DocumentsUpdateSchema>;
 
 export const DocumentsMoveSchema = BaseSchema.extend({
   body: BaseIdSchema.extend({
-    /** Id of collection to which the doc is supposed to be moved */
-    collectionId: z.uuid().optional().nullish(),
+    /** Id of collection to which the doc is supposed to be moved, or "personal" for the personal collection */
+    collectionId: z
+      .union([z.uuid(), z.literal(PersonalCollectionId)])
+      .nullish(),
 
     /** Parent Id, in case if the doc is moved to a new parent */
     parentDocumentId: z.uuid().nullish(),
@@ -550,8 +575,10 @@ export const DocumentsImportSchema = BaseSchema.extend({
         ])
         .optional(),
 
-      /** Import docs to this collection */
-      collectionId: z.uuid().nullish(),
+      /** Import docs to this collection, or "personal" for the personal collection */
+      collectionId: z
+        .union([z.uuid(), z.literal(PersonalCollectionId)])
+        .nullish(),
 
       /** Import under this parent doc */
       parentDocumentId: z.uuid().nullish(),
@@ -593,8 +620,10 @@ export const DocumentsCreateSchema = BaseSchema.extend({
     /** Boolean to denote if the doc should be published */
     publish: z.boolean().optional(),
 
-    /** Collection to create document within  */
-    collectionId: z.uuid().nullish(),
+    /** Collection to create document within, or "personal" for the personal collection */
+    collectionId: z
+      .union([z.uuid(), z.literal(PersonalCollectionId)])
+      .nullish(),
 
     /** Index to create the document at within the collection */
     index: z.number().optional(),
@@ -623,6 +652,9 @@ export const DocumentsCreateSchema = BaseSchema.extend({
         headingPrefix: z.enum(HeadingPrefixStyle).optional(),
       })
       .nullish(),
+
+    /** IDs of the users that own the document */
+    ownerIds: z.array(z.uuid()).max(DocumentValidation.maxOwners).optional(),
   }),
 }).refine(
   (req) =>
@@ -657,8 +689,18 @@ export const DocumentsAddUserSchema = BaseSchema.extend({
     userId: z.uuid(),
     /** Permission to be granted to the added user */
     permission: z.enum(DocumentPermission).optional(),
+    /** Whether the user is an owner of the document, owners can manage it */
+    owner: z.boolean().optional(),
+    /** Whether to notify the added user or group members, defaults to true */
+    notify: z.boolean().default(true),
   }),
-});
+}).refine(
+  (req) =>
+    !req.body.owner ||
+    req.body.permission === undefined ||
+    req.body.permission === DocumentPermission.Admin,
+  { message: "Owners must have the manage permission" }
+);
 
 export type DocumentsAddUserReq = z.infer<typeof DocumentsAddUserSchema>;
 
@@ -674,9 +716,9 @@ export type DocumentsRemoveUserReq = z.infer<typeof DocumentsRemoveUserSchema>;
 export const DocumentsAddGroupSchema = BaseSchema.extend({
   body: BaseIdSchema.extend({
     groupId: z.uuid(),
-    permission: z
-      .enum(DocumentPermission)
-      .prefault(DocumentPermission.ReadWrite),
+    permission: z.enum(DocumentPermission).optional(),
+    /** Whether to notify the added user or group members, defaults to true */
+    notify: z.boolean().default(true),
   }),
 });
 
@@ -692,14 +734,6 @@ export type DocumentsRemoveGroupReq = z.infer<
   typeof DocumentsRemoveGroupSchema
 >;
 
-export const DocumentsSharedWithUserSchema = BaseSchema.extend({
-  body: DocumentsSortParamsSchema,
-});
-
-export type DocumentsSharedWithUserReq = z.infer<
-  typeof DocumentsSharedWithUserSchema
->;
-
 export const DocumentsMembershipsSchema = BaseSchema.extend({
   body: BaseIdSchema.extend({
     query: z.string().optional(),
@@ -710,11 +744,3 @@ export const DocumentsMembershipsSchema = BaseSchema.extend({
 export type DocumentsMembershipsReq = z.infer<
   typeof DocumentsMembershipsSchema
 >;
-
-export const DocumentsSitemapSchema = BaseSchema.extend({
-  query: z.object({
-    shareId: zodShareIdType().optional(),
-  }),
-});
-
-export type DocumentsSitemapReq = z.infer<typeof DocumentsSitemapSchema>;

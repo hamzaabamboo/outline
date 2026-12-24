@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { EmptyResultError } from "sequelize";
 import {
   FileOperationFormat,
   FileOperationState,
@@ -75,6 +76,19 @@ describe("FileOperation", () => {
       expect(ValidateKey.isValid(key)).toBe(true);
     });
 
+    it("should truncate a long name", () => {
+      const key = FileOperation.getExportKey({
+        name: "a".repeat(255),
+        teamId: randomUUID(),
+        format: FileOperationFormat.MarkdownZip,
+      });
+
+      expect(key.length).toBeLessThanOrEqual(255);
+      expect(key.endsWith(`/${"a".repeat(100)}-export.markdown.zip`)).toBe(
+        true
+      );
+    });
+
     it("should not allow the name to traverse to another bucket", () => {
       const key = FileOperation.getExportKey({
         name: `../../../public/${randomUUID()}/${randomUUID()}/x`,
@@ -116,6 +130,12 @@ describe("FileOperation", () => {
           rejectOnEmpty: error,
         })
       ).rejects.toThrow(error);
+    });
+
+    it("should throw when rejectOnEmpty is set and the id is not a string", async () => {
+      await expect(
+        FileOperation.findByPk(123, { rejectOnEmpty: true })
+      ).rejects.toThrow(EmptyResultError);
     });
   });
 });

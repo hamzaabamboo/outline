@@ -36,6 +36,7 @@ import DelayedMount from "~/components/DelayedMount";
 import lazyWithRetry from "@shared/utils/lazyWithRetry";
 import { ShareContext } from "@shared/hooks/useShare";
 import ClickablePadding from "~/components/ClickablePadding";
+import Presentation from "~/components/Presentation";
 
 const Login = lazyWithRetry(() => import("../Login"));
 
@@ -138,7 +139,7 @@ function SharedScene() {
 
   const pageTitle =
     model instanceof Collection
-      ? model.name
+      ? model.displayName
       : model instanceof Document
         ? model.title
         : undefined;
@@ -218,7 +219,7 @@ function SharedScene() {
               config?.name && isCloudHosted ? (
                 <Content>
                   {t(
-                    "{{ teamName }} is using {{ appName }} to share documents, please login to continue.",
+                    "{{ teamName }} is using {{ appName }} to share documents. Please log in to continue.",
                     {
                       teamName: config.name,
                       appName: env.APP_NAME,
@@ -272,6 +273,7 @@ function SharedScene() {
               ) : null}
             </Layout>
             <SharedCommandBar />
+            <Presentation />
             <ClickablePadding minHeight="20vh" />
           </DocumentContextProvider>
         </ThemeProvider>

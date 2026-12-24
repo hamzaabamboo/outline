@@ -1,4 +1,5 @@
 import { Schema } from "prosemirror-model";
+import env from "../env";
 import type { ProsemirrorData } from "../types";
 import type { CommentMark } from "./ProsemirrorHelper";
 import { ProsemirrorHelper } from "./ProsemirrorHelper";
@@ -23,6 +24,12 @@ const schema = new Schema({
         alt: { default: null },
         marks: { default: undefined },
       },
+    },
+    video: {
+      group: "block",
+      atom: true,
+      attrs: { title: { default: null } },
+      leafText: (node) => node.attrs.title,
     },
     text: { group: "inline" },
   },
@@ -259,6 +266,40 @@ describe("ProsemirrorHelper", () => {
     });
   });
 
+  describe("attachmentsToAbsoluteUrls", () => {
+    it("converts every attachment url", () => {
+      const src =
+        "/api/attachments.redirect?id=12345678-1234-1234-1234-123456789012";
+      const data: ProsemirrorData = {
+        type: "doc",
+        content: [
+          { type: "image", attrs: { src } },
+          { type: "image", attrs: { src } },
+          { type: "image", attrs: { src } },
+        ],
+      };
+
+      const result = ProsemirrorHelper.attachmentsToAbsoluteUrls(data);
+      expect(result.content?.map((node) => node.attrs?.src)).toEqual([
+        env.URL + src,
+        env.URL + src,
+        env.URL + src,
+      ]);
+    });
+
+    it("converts uppercase attachment urls", () => {
+      const src =
+        "/api/attachments.redirect?id=ABCDEF12-3456-789A-BCDE-F0123456789A";
+      const data: ProsemirrorData = {
+        type: "doc",
+        content: [{ type: "image", attrs: { src } }],
+      };
+
+      const result = ProsemirrorHelper.attachmentsToAbsoluteUrls(data);
+      expect(result.content?.[0].attrs?.src).toEqual(env.URL + src);
+    });
+  });
+
   describe("removeMarks", () => {
     it("should remove specified mark types from text nodes", () => {
       const doc: ProsemirrorData = {
@@ -307,7 +348,7 @@ describe("ProsemirrorHelper", () => {
       };
 
       const result = ProsemirrorHelper.removeMarks(doc, ["comment"]);
-      expect(result.content![0].content![0].content![0].marks).toEqual([]);
+      expect(result.content![0].content![0].content![0].marks).toBeUndefined();
     });
 
     it("should remove marks from node attrs.marks", () => {
@@ -403,7 +444,58 @@ describe("ProsemirrorHelper", () => {
     });
   });
 
+  describe("trim", () => {
+    it("removes empty paragraphs from the start and end", () => {
+      const result = ProsemirrorHelper.trim(
+        doc(
+          paragraph(),
+          paragraph({ type: "text", text: "Hello" }),
+          paragraph()
+        )
+      );
+
+      expect(result.childCount).toEqual(1);
+      expect(result.textContent).toEqual("Hello");
+    });
+
+    it("keeps a boundary block containing an untitled video", () => {
+      const result = ProsemirrorHelper.trim(
+        doc(
+          paragraph({ type: "text", text: "Hello" }),
+          table({ type: "video" })
+        )
+      );
+
+      expect(result.childCount).toEqual(2);
+    });
+
+    it("keeps a titled leaf block at the end", () => {
+      const result = ProsemirrorHelper.trim(
+        doc(paragraph({ type: "text", text: "Hello" }), {
+          type: "video",
+          attrs: { title: "Clip" },
+        })
+      );
+
+      expect(result.childCount).toEqual(2);
+    });
+  });
+
   describe("getHeadings", () => {
+    it("gives each heading a unique id", () => {
+      const node = doc(
+        heading("Setup", 2),
+        heading("Setup", 2),
+        heading("Setup 1", 2)
+      );
+
+      expect(ProsemirrorHelper.getHeadings(node).map((h) => h.id)).toEqual([
+        "h-setup",
+        "h-setup-1",
+        "h-setup-1-1",
+      ]);
+    });
+
     it("marks headings that are nested inside tables", () => {
       const node = doc(
         heading("One", 1),
