@@ -69,7 +69,7 @@ async function getSignedOgImageUrl(
     return imageUrl;
   }
 
-  const match = imageUrl.match(attachmentRedirectRegex);
+  const match = imageUrl.match(new RegExp(attachmentRedirectRegex.source, "i"));
   if (!match?.groups?.id) {
     return imageUrl;
   }
