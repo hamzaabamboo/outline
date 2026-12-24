@@ -5,7 +5,9 @@ import { ValidateKey, isISO8601Duration } from "./validation";
 describe("#ValidateKey.isValid", () => {
   it("should return false if number of key components is incorrect", () => {
     expect(
-      ValidateKey.isValid(`${Buckets.uploads}/${randomUUID()}/${randomUUID()}`)
+      ValidateKey.isValid(
+        `${Buckets.uploads}/${randomUUID()}/${randomUUID()}/foo/bar`
+      )
     ).toBe(false);
   });
 
