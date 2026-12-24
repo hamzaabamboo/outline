@@ -1,0 +1,126 @@
+name: Fork image
+
+on:
+  push:
+    branches: ["update/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: fork-image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DO_NOT_TRACK: "1"
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  check:
+    if: github.repository_owner != 'outline'
+    runs-on: ubuntu-latest
+    env:
+      NODE_ENV: test
+      NODE_OPTIONS: --max-old-space-size=8192
+      DATABASE_URL: postgres://postgres:password@localhost:5432/outline_test
+      REDIS_URL: redis://127.0.0.1:6379
+      URL: http://localhost:3000
+      SECRET_KEY: F0E5AD933D7F6FD8F4DBB3E038C501C052DC0593C686D21ACB30AE205D2F634B
+      UTILS_SECRET: "123456"
+      SMTP_USERNAME: localhost
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/install
+      - run: yarn tsc --incremental false
+      - run: yarn lint --quiet
+      - run: yarn test:app
+      - run: yarn test:shared
+
+  image:
+    if: github.repository_owner != 'outline'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve versions
+        id: meta
+        run: |
+          git fetch --depth=1 origin main
+          version=$(jq -r .version package.json)
+          previous=$(git show FETCH_HEAD:package.json | jq -r .version)
+          tag="${version}-${GITHUB_SHA::9}"
+          {
+            echo "tag=$tag"
+            echo "candidate=${IMAGE,,}:candidate-${GITHUB_SHA::9}"
+            echo "image=${IMAGE,,}:$tag"
+            echo "previous=$previous"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: |
+          docker build -f Dockerfile.base -t outline-base .
+          docker build \
+            --build-arg BASE_IMAGE=outline-base \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "${{ steps.meta.outputs.image }}" .
+
+      - name: Test upgrade from the deployed version
+        env:
+          IMAGE_NEW: ${{ steps.meta.outputs.image }}
+          IMAGE_OLD: outlinewiki/outline:${{ steps.meta.outputs.previous }}
+        run: |
+          docker network create upgrade
+          docker run -d --name postgres --network upgrade \
+            -e POSTGRES_USER=user -e POSTGRES_PASSWORD=pass -e POSTGRES_DB=outline postgres:14
+          docker run -d --name redis --network upgrade redis:8
+          timeout 60 bash -c 'until docker exec postgres pg_isready -h 127.0.0.1 -U user -d outline; do sleep 1; done'
+
+          start() {
+            docker run -d --name "$1" --network upgrade -p 3015:3015 \
+              -e NODE_ENV=production -e PORT=3015 -e URL=http://localhost:3015 -e FORCE_HTTPS=false \
+              -e SECRET_KEY="$(printf '0%.0s' {1..64})" -e UTILS_SECRET=upgrade-test \
+              -e DATABASE_URL=postgres://user:pass@postgres:5432/outline -e PGSSLMODE=disable \
+              -e REDIS_URL=redis://redis:6379 -e FILE_STORAGE=local -e ENABLE_UPDATES=false "$2"
+            if ! timeout 240 bash -c 'until curl -fsS http://localhost:3015/_health; do sleep 2; done'; then
+              docker logs "$1"
+              return 1
+            fi
+          }
+          count() {
+            docker exec postgres psql -U user -d outline -Atc 'select count(*) from "SequelizeMeta"'
+          }
+
+          start old "$IMAGE_OLD"
+          before=$(count)
+          docker rm -f old
+          start new "$IMAGE_NEW"
+          after=$(count)
+          curl -fsS -o /dev/null http://localhost:3015/
+          echo "Upgraded ${IMAGE_OLD} to ${IMAGE_NEW}: ${before} to ${after} migrations" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Push candidate
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag "${{ steps.meta.outputs.image }}" "${{ steps.meta.outputs.candidate }}"
+          docker push "${{ steps.meta.outputs.candidate }}"
+
+  publish:
+    needs: [check, image]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Publish release tag
+        env:
+          TAG: ${{ needs.image.outputs.tag }}
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx imagetools create -t "${IMAGE,,}:$TAG" "${IMAGE,,}:candidate-${GITHUB_SHA::9}"
+          docker buildx imagetools inspect "${IMAGE,,}:$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
